@@ -38,6 +38,7 @@ static constexpr std::array<std::string_view, 2> dictionary_only_setting_names{"
     DECLARE(UInt64, max_streams, 4, "Max number of streams to read from static table.", 0) \
     DECLARE(UInt64, lookup_throttler_max_requests_per_second, 200000, "Maximum number of lookup requests per second to YTsaurus. Set to 0 to disable throttling.", 0) \
     DECLARE(UInt64, lookup_max_rows_per_query, 0, "Maximum number of rows per YTsaurus lookup request. 0 (the default) is unlimited: a selective load is sent as a single request.", 0) \
+    DECLARE(Bool, read_table_arrow_encoding, false, "Request the Apache Arrow IPC stream format instead of JSON when reading static tables via `read_table`. Faster and more compact for flat, scalar-typed schemas; complex and some temporal types may not map cleanly, so it is opt-in. Only affects static tables. Experimental.", 0) \
 
 DECLARE_SETTINGS_TRAITS(YTsaurusSettingsTraits, LIST_OF_YTSAURUS_SETTINGS, YTSAURUS_SETTINGS_SUPPORTED_TYPES)
 IMPLEMENT_SETTINGS_TRAITS(YTsaurusSettingsTraits, LIST_OF_YTSAURUS_SETTINGS, YTsaurusSettings, YTsaurusSetting)

@@ -6,16 +6,16 @@
 #include <DataTypes/DataTypeString.h>
 #include <Interpreters/Context.h>
 #include <Parsers/ASTIdentifier.h>
+#include <Processors/QueryPlan/QueryPlan.h>
 #include <Storages/StorageFactory.h>
 #include <Storages/YTsaurus/StorageYTsaurus.h>
+#include <Storages/YTsaurus/ReadFromYTsaurusStep.h>
 #include <Storages/checkAndGetLiteralArgument.h>
 #include <Storages/NamedCollectionsHelpers.h>
 #include <Common/ErrorCodes.h>
 #include <Core/Settings.h>
-#include <Processors/Sources/YTsaurusSource.h>
 #include <Core/YTsaurus/YTsaurusClient.h>
 #include <Interpreters/evaluateConstantExpression.h>
-#include <QueryPipeline/Pipe.h>
 
 #include <boost/algorithm/string/split.hpp>
 
@@ -80,10 +80,11 @@ VirtualColumnsDescription StorageYTsaurus::createVirtuals()
     return desc;
 }
 
-Pipe StorageYTsaurus::read(
+void StorageYTsaurus::readImpl(
+    QueryPlan & query_plan,
     const Names & column_names,
     const StorageSnapshotPtr & storage_snapshot,
-    SelectQueryInfo & /*query_info*/,
+    SelectQueryInfo & query_info,
     ContextPtr context,
     QueryProcessingStage::Enum /*processed_stage*/,
     size_t max_block_size,
@@ -95,12 +96,22 @@ Pipe StorageYTsaurus::read(
     ColumnsDescription columns_description = storage_snapshot->metadata->getColumns();
     for (const String & column_name : column_names)
     {
-        auto column_data = columns_description.getPhysical(column_name);
+        NameAndTypePair column_data = columns_description.getPhysical(column_name);
         sample_block->insert({ column_data.type, column_data.name });
     }
 
-    YTsaurusClientPtr client(new YTsaurusClient(context, client_connection_info));
-    return YTsaurusSourceFactory::createPipe(client, cypress_path, {.settings = settings}, sample_block, max_block_size, num_streams);
+    auto reading = std::make_unique<ReadFromYTsaurusStep>(
+        column_names,
+        query_info,
+        storage_snapshot,
+        context,
+        std::move(sample_block),
+        client_connection_info,
+        cypress_path,
+        settings,
+        max_block_size,
+        num_streams);
+    query_plan.addStep(std::move(reading));
 }
 
 YTsaurusStorageConfiguration StorageYTsaurus::processNamedCollectionResult(
