@@ -57,7 +57,8 @@ public:
 
     using StorageWithCommonVirtualColumns::read;
 
-    Pipe read(
+    void readImpl(
+        QueryPlan & query_plan,
         const Names & column_names,
         const StorageSnapshotPtr & storage_snapshot,
         SelectQueryInfo & query_info,

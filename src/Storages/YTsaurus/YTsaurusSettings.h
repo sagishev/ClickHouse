@@ -1,5 +1,7 @@
 #pragma once
 
+#include "config.h"
+
 #if USE_YTSAURUS
 #include <Core/BaseSettingsFwdMacros.h>
 #include <Core/SettingsEnums.h>

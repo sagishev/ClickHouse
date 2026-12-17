@@ -6,6 +6,7 @@
 #include <Interpreters/Context_fwd.h>
 #include <Processors/ISource.h>
 #include <Core/YTsaurus/YTsaurusClient.h>
+#include <Processors/Formats/IInputFormat.h>
 #include <Processors/Formats/Impl/JSONEachRowRowInputFormat.h>
 #include <Storages/YTsaurus/YTsaurusSettings.h>
 #include <QueryPipeline/Pipe.h>
@@ -39,29 +40,36 @@ struct YTsaurusTableSourceOptions
     YTsaurusTableLockPtr table_lock = nullptr;
     bool check_types_allow_nullable = false;
     ThrottlerPtr lookup_throttler = nullptr;
+    String read_table_columns_attr = "";
+    std::optional<String> read_table_key_ranges_attr = std::nullopt;
 };
 
 class YTsaurusTableSourceStaticTable final : public ISource
 {
 public:
     YTsaurusTableSourceStaticTable(
-        YTsaurusClientPtr client_, const String & cypress_path, std::pair<size_t, size_t> rows_range_, const YTsaurusTableSourceOptions & source_options_, const SharedHeader & sample_block_, const UInt64 & max_block_size_);
+        YTsaurusClientPtr client_, const String & cypress_path, const YTsaurusReadTableSettings & read_table_settings_, const YTsaurusTableSourceOptions & source_options_, const SharedHeader & sample_block_, const UInt64 & max_block_size_);
     ~YTsaurusTableSourceStaticTable() override = default;
 
     String getName() const override { return "YTsaurusTableSourceStaticTable"; }
 
 private:
     Chunk generate() override;
+    Chunk generateJson();
+    Chunk generateArrow();
 
     YTsaurusClientPtr client;
     const String cypress_path;
-    std::pair<size_t, size_t> rows_range;
+    const YTsaurusReadTableSettings read_table_settings;
     const YTsaurusTableSourceOptions source_options;
     const SharedHeader sample_block;
     const UInt64 max_block_size;
 
     std::unique_ptr<JSONEachRowRowInputFormat> json_row_format;
+    std::unique_ptr<IInputFormat> arrow_input_format;
     ReadBufferPtr read_buffer;
+    std::unique_ptr<OpenTelemetry::ManualSpan> read_span;
+    size_t read_rows = 0;
 };
 
 class YTsaurusTableSourceDynamicTableSelect final : public ISource
@@ -130,10 +138,28 @@ private:
     std::unique_ptr<JSONEachRowRowInputFormat> json_row_format;
 };
 
+struct YTsaurusResolvedTable
+{
+    String cypress_path;
+    YTsaurusNodeAttributes attributes;
+    YTsaurusTableLockPtr table_lock;
+};
+
 struct YTsaurusSourceFactory
 {
+    static YTsaurusResolvedTable resolveTable(YTsaurusClientPtr client, const String & cypress_path, const YTsaurusSettings & settings);
+
     static Pipe
     createPipe(YTsaurusClientPtr client, const String & cypress_path, YTsaurusTableSourceOptions source_options, const SharedHeader & sample_block, UInt64 max_block_size, UInt64 max_streams);
+
+    static Pipe createPipe(
+        YTsaurusClientPtr client,
+        const YTsaurusResolvedTable & table,
+        const String & table_cypress_path,
+        YTsaurusTableSourceOptions source_options,
+        const SharedHeader & sample_block,
+        UInt64 max_block_size,
+        UInt64 max_streams);
 };
 
 }

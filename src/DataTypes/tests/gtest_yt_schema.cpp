@@ -69,7 +69,7 @@ TEST(YTDataType, CheckSimpleTypeConversation) {
 
     ASSERT_TRUE(checkColumnType(createSimpleTypeJson("string", true), CH_TYPE("String")));
     ASSERT_TRUE(checkColumnType(createSimpleTypeJson("utf8", true), CH_TYPE("String")));
-    ASSERT_TRUE(checkColumnType(createSimpleTypeJson("json", true), CH_TYPE("JSON")));
+    ASSERT_TRUE(checkColumnType(createSimpleTypeJson("json", true), CH_TYPE("String")));
     ASSERT_TRUE(checkColumnType(createSimpleTypeJson("uuid", true), CH_TYPE("UUID")));
 
     /// The `date32` and `date` types are not checked until https://github.com/ClickHouse/ClickHouse/issues/82003 is resolved.
@@ -292,7 +292,7 @@ TEST(YTDataType, CheckTagged) {
         Poco::JSON::Object::Ptr tagged(new Poco::JSON::Object());
         tagged->set("type_name", "tagged");
         tagged->set("tag", "image/svg");
-        tagged->set("type", "string");
+        tagged->set("item", "string");
         json->set("type_v3", tagged);
 
         ASSERT_TRUE(checkColumnType(json, CH_TYPE("String")));

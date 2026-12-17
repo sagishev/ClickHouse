@@ -29,7 +29,7 @@ namespace ErrorCodes
 
 
 /// https://ytsaurus.tech/docs/en/user-guide/storage/data-types#schema_primitive
-DataTypePtr convertYTPrimitiveType(const String & data_type, bool type_v3)
+DataTypePtr convertYTPrimitiveType(const String & data_type)
 {
     DataTypePtr data_type_ptr;
     if (data_type == "int64")
@@ -72,7 +72,7 @@ DataTypePtr convertYTPrimitiveType(const String & data_type, bool type_v3)
     {
         data_type_ptr = DataTypeFactory::instance().get("Float64");
     }
-    else if ((data_type == "boolean" && !type_v3) || (data_type == "bool" && type_v3))
+    else if (data_type == "boolean" || data_type == "bool")
     {
         data_type_ptr = DataTypeFactory::instance().get("Bool");
     }
@@ -86,7 +86,7 @@ DataTypePtr convertYTPrimitiveType(const String & data_type, bool type_v3)
     }
     else if (data_type == "json")
     {
-        data_type_ptr = DataTypeFactory::instance().get("JSON");
+        data_type_ptr = DataTypeFactory::instance().get("String");
     }
     else if (data_type == "uuid")
     {
@@ -147,11 +147,12 @@ static bool isTypeComplex(const Poco::Dynamic::Var & item)
 
 DataTypePtr convertYTItemType(const Poco::Dynamic::Var & item)
 {
-    if (!isTypeComplex(item))
-    {
-        return convertYTPrimitiveType(item.extract<String>(), false);
-    }
-    return convertYTTypeV3(item.extract<Poco::JSON::Object::Ptr>());
+    DataTypePtr data_type = isTypeComplex(item)
+        ? convertYTTypeV3(item.extract<Poco::JSON::Object::Ptr>())
+        : convertYTPrimitiveType(item.extract<String>());
+    if (!data_type)
+        throw Exception(ErrorCodes::INCORRECT_DATA, "Couldn't parse YT type {}", item.toString());
+    return data_type;
 }
 
 DataTypePtr convertYTDecimal(const Poco::JSON::Object::Ptr & json)
@@ -167,8 +168,8 @@ DataTypePtr convertYTDecimal(const Poco::JSON::Object::Ptr & json)
     {
         throw Exception(ErrorCodes::INCORRECT_DATA, "Couldn't parse 'decimal' type from YT('precision' or 'scale' is not integer)");
     }
-    auto precision = precision_var.extract<size_t>();
-    auto scale = scale_var.extract<size_t>();
+    auto precision = precision_var.convert<size_t>();
+    auto scale = scale_var.convert<size_t>();
     if (precision <=  DataTypeDecimalBase<Decimal32>::maxPrecision())
         data_type_ptr = make_intrusive<DataTypeDecimal<Decimal32>>(static_cast<UInt32>(precision), static_cast<UInt32>(scale));
     else if (precision <= DataTypeDecimalBase<Decimal64>::maxPrecision())
@@ -275,11 +276,11 @@ DataTypePtr convertYTStruct(const Poco::JSON::Object::Ptr &json)
 
 DataTypePtr convertYTTagged(const Poco::JSON::Object::Ptr & json)
 {
-    if (!json->has("tag") || !json->has("type"))
+    if (!json->has("tag") || !json->has("item"))
     {
         throw Exception(ErrorCodes::INCORRECT_DATA, "Couldn't parse 'tagged' type from YTsaurus");
     }
-    return convertYTItemType(json->get("type"));
+    return convertYTItemType(json->get("item"));
 }
 
 DataTypePtr convertYTTypeV3(const Poco::JSON::Object::Ptr & json)
@@ -333,9 +334,10 @@ DataTypePtr convertYTTypeV3(const Poco::JSON::Object::Ptr & json)
 DataTypePtr convertYTSchema(const Poco::JSON::Object::Ptr & json)
 {
     DataTypePtr data_type_ptr;
-    if (json->has("type"))
+    const bool has_complex_type_v3 = json->has("type_v3") && isTypeComplex(json->get("type_v3"));
+    if (json->has("type") && !has_complex_type_v3)
     {
-        data_type_ptr = convertYTPrimitiveType(json->getValue<String>("type"), false);
+        data_type_ptr = convertYTPrimitiveType(json->getValue<String>("type"));
         if (data_type_ptr && data_type_ptr->getName() != "Dynamic")
         {
             if (!json->has("required"))
@@ -378,7 +380,7 @@ DataTypePtr convertYTSchema(const Poco::JSON::Object::Ptr & json)
         if (!isTypeComplex(value))
         {
             chassert(value.isString());
-            auto data_type = convertYTPrimitiveType(value.extract<String>(), true);
+            auto data_type = convertYTPrimitiveType(value.extract<String>());
             if (!data_type)
             {
                 throw Exception(ErrorCodes::INCORRECT_DATA, "Incorrect primitive type");
