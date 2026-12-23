@@ -48,7 +48,8 @@ public:
         YTsaurusStorageConfiguration configuration_,
         const ColumnsDescription & columns_,
         const ConstraintsDescription & constraints_,
-        const String & comment);
+        const String & comment,
+        bool distributed_processing_ = false);
 
     std::string getName() const override { return "YTsaurus"; }
     bool isRemote() const override { return true; }
@@ -58,7 +59,8 @@ public:
 
     using StorageWithCommonVirtualColumns::read;
 
-    Pipe read(
+    void readImpl(
+        QueryPlan & query_plan,
         const Names & column_names,
         const StorageSnapshotPtr & storage_snapshot,
         SelectQueryInfo & query_info,
@@ -71,6 +73,8 @@ private:
     const String cypress_path;
     YTsaurusSettings settings;
     YTsaurusClient::ConnectionInfo client_connection_info;
+    /// On a node of `ytsaurusCluster`: read the tasks that the initiator hands out.
+    bool distributed_processing;
 
     LoggerPtr log;
 };

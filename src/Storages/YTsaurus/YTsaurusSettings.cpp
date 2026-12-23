@@ -32,7 +32,8 @@ static constexpr std::array<std::string_view, 3> dictionary_only_setting_names{
     DECLARE(Bool, force_read_table, false, "Force the use of read table instead of lookups for dynamic tables.", 0) \
     DECLARE(Bool, encode_utf8, false, "Enable the utf8 encoding in ytsaurus responses.", 0) \
     DECLARE(Bool, enable_heavy_proxy_redirection, true, "Enable redirection to heavy proxies for heavy queries. See: https://ytsaurus.tech/docs/en/user-guide/proxy/http-reference#hosts", 0) \
-    DECLARE(Bool, use_lock, true, "Lock table to do request, to get consistent snapshot. See: https://ytsaurus.tech/docs/en/user-guide/storage/transactions#locks", 0) \
+    DECLARE(Bool, use_lock, false, "Take a snapshot lock of the table in a transaction and read under it, to get a consistent snapshot. It costs three master mutations per query (start, lock, commit). See: https://ytsaurus.tech/docs/en/user-guide/storage/transactions#locks", 0) \
+    DECLARE(String, metadata_read_from, "leader", "The master peer that serves the table attributes read before a query: `leader` (consistent and does not wait for the followers to catch up), `follower` (the YTsaurus default) or `cache` (the master cache: the fastest, may be stale). Without `use_lock` only.", 0) \
     DECLARE(Milliseconds, transaction_timeout_ms, 150000, "Timeout for YTSaurus transaction.", 0) \
     DECLARE(UInt64, min_rows_for_spawn_stream, 1000, "Min number of rows to spawn the new stream. To use 8 streams the table must hold at least 8 * `min_rows_for_spawn_stream` rows.", 0) \
     DECLARE(UInt64, max_streams, 4, "Max number of streams to read from static table.", 0) \
@@ -41,6 +42,10 @@ static constexpr std::array<std::string_view, 3> dictionary_only_setting_names{
     DECLARE(UInt64, select_page_size, 0, "Maximum rows per `select_rows` for full dictionary loads. `0` uses one request.", 0) \
     DECLARE(UInt64, lookup_throttler_max_requests_per_second, 200000, "Maximum number of lookup requests per second to YTsaurus. Set to 0 to disable throttling.", 0) \
     DECLARE(UInt64, lookup_max_rows_per_query, 0, "Maximum number of rows per YTsaurus lookup request. 0 (the default) is unlimited: a selective load is sent as a single request.", 0) \
+    DECLARE(Bool, read_table_arrow_encoding, false, "Request the Apache Arrow IPC stream format instead of JSON when reading static tables via `read_table`. Faster and more compact for flat, scalar-typed schemas; complex and some temporal types may not map cleanly, so it is opt-in. Only affects static tables. Experimental.", 0) \
+    DECLARE(UInt64, cluster_data_weight_per_partition, 32 * 1024 * 1024, "`ytsaurusCluster`: the data weight of one read task. By default the table is split by rows into `data_weight / cluster_data_weight_per_partition` tasks (the data weight of the whole table), but into no more tasks than `cluster_max_partition_count`. With `cluster_partition_tables` it is the data weight of the read columns in a partition.", 0) \
+    DECLARE(UInt64, cluster_max_partition_count, 0, "`ytsaurusCluster`: the maximum number of read tasks; when the table would need more, the tasks get larger. 0 means one task per reading stream of the cluster (the shards times `max_streams`, at most `max_threads`), so that every stream asks YTsaurus for the table metadata once.", 0) \
+    DECLARE(Bool, cluster_partition_tables, false, "`ytsaurusCluster`: split the table with YTsaurus `partition_tables` (by the data weight of the read columns within the pushed key ranges) instead of by rows. It costs one more round of master requests before the reading starts.", 0) \
 
 DECLARE_SETTINGS_TRAITS(YTsaurusSettingsTraits, LIST_OF_YTSAURUS_SETTINGS, YTSAURUS_SETTINGS_SUPPORTED_TYPES)
 IMPLEMENT_SETTINGS_TRAITS(YTsaurusSettingsTraits, LIST_OF_YTSAURUS_SETTINGS, YTsaurusSettings, YTsaurusSetting)

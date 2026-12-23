@@ -8,8 +8,13 @@
 #include <Common/StringUtils.h>
 #include <Common/quoteString.h>
 #include <Common/re2.h>
-#include <Poco/String.h>
+#include <Common/setThreadName.h>
+#include <Common/threadPoolCallbackRunner.h>
 #include <DataTypes/DataTypeString.h>
+#include <Formats/FormatSettings.h>
+#include <IO/SharedThreadPools.h>
+#include <Poco/String.h>
+#include <Processors/Formats/Impl/ArrowIPC/ArrowIPCBlockInputFormat.h>
 #include <fmt/ranges.h>
 #include <algorithm>
 #include <ranges>
@@ -34,6 +39,7 @@ namespace YTsaurusSetting
     extern const YTsaurusSettingsBool skip_unknown_columns;
     extern const YTsaurusSettingsBool force_read_table;
     extern const YTsaurusSettingsBool use_lock;
+    extern const YTsaurusSettingsString metadata_read_from;
     extern const YTsaurusSettingsMilliseconds transaction_timeout_ms;
     extern const YTsaurusSettingsUInt64 min_rows_for_spawn_stream;
     extern const YTsaurusSettingsUInt64 max_streams;
@@ -41,14 +47,15 @@ namespace YTsaurusSetting
     extern const YTsaurusSettingsUInt64 select_page_size;
     extern const YTsaurusSettingsUInt64Auto input_row_limit;
     extern const YTsaurusSettingsUInt64Auto output_row_limit;
+    extern const YTsaurusSettingsBool read_table_arrow_encoding;
 }
 
 YTsaurusTableSourceStaticTable::YTsaurusTableSourceStaticTable(
-    YTsaurusClientPtr client_, const String & cypress_path_, std::pair<size_t, size_t> rows_range_, const YTsaurusTableSourceOptions & source_options_, const SharedHeader & sample_block_, const UInt64 & max_block_size_)
+    YTsaurusClientPtr client_, const String & cypress_path_, const YTsaurusReadTableSettings & read_table_settings_, const YTsaurusTableSourceOptions & source_options_, const SharedHeader & sample_block_, const UInt64 & max_block_size_)
     : ISource(std::make_shared<const Block>(sample_block_->cloneEmpty()))
     , client(std::move(client_))
     , cypress_path(cypress_path_)
-    , rows_range(std::move(rows_range_))
+    , read_table_settings(read_table_settings_)
     , source_options(source_options_)
     , sample_block(sample_block_)
     , max_block_size(max_block_size_)
@@ -56,7 +63,174 @@ YTsaurusTableSourceStaticTable::YTsaurusTableSourceStaticTable(
 {
 }
 
+bool YTsaurusTableSourceStaticTable::takeReadTask()
+{
+    bool taken = false;
+    {
+        /// The first wait happens before the stream span exists, so a stream that gets no task has only this span.
+        OpenTelemetry::ParentSpanGuard parent_guard(read_span ? read_span->getSpanId() : 0);
+        OpenTelemetry::SpanHolder wait_span("YTsaurus::wait_for_task");
+        taken = source_options.next_read_task(cypress_path, read_table_settings);
+        wait_span.addAttribute("yt.task", taken ? "received" : "none left");
+    }
+    if (!taken)
+        return false;
+    if (!read_span)
+        read_span = std::make_unique<OpenTelemetry::ManualSpan>("YTsaurus::read_table_stream", OpenTelemetry::SpanKind::CLIENT);
+    reading_task = true;
+    ++read_tasks;
+    return true;
+}
+
+size_t YTsaurusStreamsOpener::add(Open open)
+{
+    std::lock_guard lock(mutex);
+    if (!streams.empty())
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "A YTsaurus stream is added after the streams have started opening");
+    opens.push_back(std::move(open));
+    return opens.size() - 1;
+}
+
+YTsaurusStreamsOpener::Stream YTsaurusStreamsOpener::take(size_t index)
+{
+    std::future<Stream> stream;
+    {
+        std::lock_guard lock(mutex);
+        if (streams.empty())
+        {
+            /// The spans of the opening go under the context of the stream that came first.
+            const OpenTelemetry::TracingContextOnThread trace_context = OpenTelemetry::CurrentContext();
+            for (Open & open_stream : opens)
+            {
+                try
+                {
+                    streams.push_back(scheduleFromThreadPoolUnsafe<Stream>(
+                        [open = std::move(open_stream), trace_context]
+                        {
+                            OpenTelemetry::TracingContextGuard trace_guard(trace_context);
+                            return open();
+                        },
+                        getIOThreadPool().get(), ThreadName::PREFETCH_READER));
+                }
+                catch (...)
+                {
+                    /// The stream that cannot be scheduled fails when it is taken.
+                    std::promise<Stream> failed;
+                    failed.set_exception(std::current_exception());
+                    streams.push_back(failed.get_future());
+                }
+            }
+            opens.clear();
+        }
+        stream = std::move(streams.at(index));
+    }
+    return stream.get();
+}
+
+YTsaurusStreamsOpener::~YTsaurusStreamsOpener()
+{
+    for (std::future<Stream> & stream : streams)
+        if (stream.valid())
+            stream.wait();
+}
+
+void YTsaurusTableSourceStaticTable::setOpener(std::shared_ptr<YTsaurusStreamsOpener> opener_)
+{
+    opener = std::move(opener_);
+    /// Copies, not `this`: the opening runs in another thread and can outlive the source if the query is cancelled.
+    opener_index = opener->add([client_copy = client, next_read_task = source_options.next_read_task, path = cypress_path, settings = read_table_settings]
+    {
+        YTsaurusStreamsOpener::Stream stream;
+        stream.cypress_path = path;
+        stream.read_table_settings = settings;
+        if (next_read_task)
+        {
+            OpenTelemetry::SpanHolder wait_span("YTsaurus::wait_for_task");
+            stream.has_task = next_read_task(stream.cypress_path, stream.read_table_settings);
+            wait_span.addAttribute("yt.task", stream.has_task ? "received" : "none left");
+            if (!stream.has_task)
+                return stream;
+        }
+        stream.has_task = true;
+        stream.read_span = std::make_unique<OpenTelemetry::ManualSpan>("YTsaurus::read_table_stream", OpenTelemetry::SpanKind::CLIENT);
+        OpenTelemetry::ParentSpanGuard parent_guard(stream.read_span->getSpanId());
+        stream.read_buffer = client_copy->readTable(stream.cypress_path, stream.read_table_settings);
+        return stream;
+    });
+}
+
+bool YTsaurusTableSourceStaticTable::takeOpenedStream()
+{
+    YTsaurusStreamsOpener::Stream stream = opener->take(opener_index);
+    opener.reset();
+    if (!stream.has_task)
+        return false;
+    cypress_path = std::move(stream.cypress_path);
+    read_table_settings = std::move(stream.read_table_settings);
+    read_buffer = std::move(stream.read_buffer);
+    read_span = std::move(stream.read_span);
+    if (source_options.next_read_task)
+    {
+        reading_task = true;
+        ++read_tasks;
+    }
+    return true;
+}
+
 Chunk YTsaurusTableSourceStaticTable::generate()
+{
+    /// A stream of `ytsaurusCluster` that got no task at all ends here.
+    const bool no_task = opener && !takeOpenedStream();
+    if (!source_options.next_read_task && !read_span)
+        read_span = std::make_unique<OpenTelemetry::ManualSpan>("YTsaurus::read_table_stream", OpenTelemetry::SpanKind::CLIENT);
+
+    while (!no_task)
+    {
+        if (source_options.next_read_task && !reading_task && !takeReadTask())
+            break;
+
+        OpenTelemetry::ParentSpanGuard parent_guard(read_span->getSpanId());
+        Chunk chunk;
+        switch (read_table_settings.format)
+        {
+            case YTsaurusReadTableFormat::Arrow:
+                chunk = generateArrow();
+                break;
+            case YTsaurusReadTableFormat::Json:
+                chunk = generateJson();
+                break;
+            case YTsaurusReadTableFormat::JsonWithTypes:
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "YTsaurus table rows cannot be read in the json_with_types format");
+        }
+
+        if (chunk)
+        {
+            read_rows += chunk.getNumRows();
+            return chunk;
+        }
+
+        if (!source_options.next_read_task)
+            break;
+
+        /// The task is read to the end: the next one gets a new `read_table` request. The format reads from the buffer,
+        /// so it goes first.
+        json_row_format.reset();
+        arrow_input_format.reset();
+        read_buffer.reset();
+        reading_task = false;
+    }
+
+    if (read_span)
+    {
+        read_span->addAttribute("yt.rows", read_rows);
+        if (source_options.next_read_task)
+            read_span->addAttribute("yt.tasks", read_tasks);
+        read_span->finish();
+    }
+    return {};
+}
+
+Chunk YTsaurusTableSourceStaticTable::generateJson()
 {
     if (!json_row_format)
     {
@@ -65,11 +239,11 @@ Chunk YTsaurusTableSourceStaticTable::generate()
         /// YTsaurus stores `timestamp`/`timestamp64` as raw ticks (microseconds for the mapped `DateTime64(6)`), not as
         /// Unix seconds, so an unquoted number must be read as the raw underlying value.
         format_settings.read_datetime_number_as_raw_value = true;
-        read_buffer = client->readTable(cypress_path, rows_range);
+        if (!read_buffer)
+            read_buffer = client->readTable(cypress_path, read_table_settings);
 
         json_row_format = std::make_unique<JSONEachRowRowInputFormat>(
             *read_buffer.get(), sample_block, IRowInputFormat::Params({.max_block_size_rows = max_block_size}), format_settings, false);
-
     }
     return json_row_format->read();
 }
@@ -143,6 +317,35 @@ bool YTsaurusTableSourceDynamicTableSelect::preparePage(Pagination & page)
     if (!std::ranges::equal(*current, std::views::iota(size_t{0}, page.tablets.size()), same_tablet))
         throw Exception(ErrorCodes::INCORRECT_DATA, "YTsaurus tablets changed while reading {}", cypress_path);
     return false;
+}
+
+Chunk YTsaurusTableSourceStaticTable::generateArrow()
+{
+#if USE_ARROW
+    if (!read_buffer)
+        read_buffer = client->readTable(cypress_path, read_table_settings);
+
+    while (true)
+    {
+        if (!arrow_input_format)
+        {
+            if (read_buffer->eof())
+                return {};
+            FormatSettings format_settings;
+            arrow_input_format = std::make_unique<ArrowIPCBlockInputFormat>(
+                *read_buffer, sample_block, /*stream_=*/true, max_block_size, format_settings);
+        }
+
+        Chunk chunk = arrow_input_format->generate();
+        if (chunk.hasRows())
+            return chunk;
+
+        arrow_input_format.reset();
+    }
+#else
+    throw Exception(ErrorCodes::NOT_IMPLEMENTED,
+        "YTsaurus Arrow encoding (read_table_arrow_encoding) requires ClickHouse to be built with Arrow support");
+#endif
 }
 
 YTsaurusTableSourceDynamicTableSelect::YTsaurusTableSourceDynamicTableSelect(
@@ -333,40 +536,76 @@ Pipe createPipeForStaticTable(
     const String & cypress_path,
     const String & table_cypress_path,
     const YTsaurusTableSourceOptions & source_options,
+    size_t rows_count,
     const SharedHeader & sample_block,
     UInt64 max_block_size,
     UInt64 max_streams)
 {
     const YTsaurusSettings & settings = source_options.settings;
-    auto rows_count = client->getTableNumberOfRows(cypress_path);
+    const String & columns_attribute = source_options.read_table_columns_attr;
+    const YTsaurusReadTableFormat read_format = settings[YTsaurusSetting::read_table_arrow_encoding] ? YTsaurusReadTableFormat::Arrow : YTsaurusReadTableFormat::Json;
+    const String read_format_name = ytsaurusReadTableFormatName(read_format);
+    const YTsaurusKeyRanges * key_ranges = source_options.read_table_key_ranges ? &*source_options.read_table_key_ranges : nullptr;
+    /// Under the transaction of the snapshot lock every stream reads the locked version of the table.
+    const String transaction_id = source_options.table_lock ? source_options.table_lock->getTransactionId() : String{};
 
     size_t max_streams_allowed = max_streams ? std::min<size_t>(settings[YTsaurusSetting::max_streams], max_streams)
                                               : settings[YTsaurusSetting::max_streams];
 
-    size_t pipes_num = max_streams_allowed;
+    size_t pipes_num = std::max<size_t>(1, max_streams_allowed);
     auto min_rows_for_spawn_stream = settings[YTsaurusSetting::min_rows_for_spawn_stream];
     if (min_rows_for_spawn_stream)
-        pipes_num = std::min(max_streams_allowed, std::max<size_t>(1u, rows_count / min_rows_for_spawn_stream));
+        pipes_num = std::min(pipes_num, std::max<size_t>(1u, rows_count / min_rows_for_spawn_stream));
+    /// Single keys are a small read: every more stream would only ask the masters for the table metadata again.
+    if (key_ranges && key_ranges->points)
+        pipes_num = 1;
 
+    /// A key range bounded on both sides is split by the key; other key ranges by rows: each stream reads the part of
+    /// the ranges within its rows.
+    std::vector<YTsaurusKeyRanges::Range> key_parts;
+    if (pipes_num > 1 && key_ranges && key_ranges->split_by_key)
+        key_parts = key_ranges->split_by_key(pipes_num);
+    if (!key_parts.empty())
+        pipes_num = key_parts.size();
     size_t rows_batch_count = rows_count / pipes_num;
     Pipes pipes;
 
     LOG_DEBUG(::getLogger("YTsaurusSourceFactory"),
-        "Will read static table {} with {} streams and rows {} in each",
-        table_cypress_path, pipes_num, rows_batch_count);
+        "Will read static table {} with {} streams split by {}, rows {} in each, key ranges {}, columns {} ({} encoding)",
+        table_cypress_path, pipes_num, key_parts.empty() ? "rows" : "key", rows_batch_count,
+        key_ranges ? buildYTsaurusRangesAttribute(key_ranges) : "none", columns_attribute.empty() ? "*" : columns_attribute, read_format_name);
 
+    auto opener = pipes_num > 1 ? std::make_shared<YTsaurusStreamsOpener>() : nullptr;
     for (size_t i = 0; i < pipes_num; ++i)
     {
-        size_t row_from = i * rows_batch_count;
-        size_t row_to = (i + 1 == pipes_num) ? rows_count : (i + 1) * rows_batch_count;
+        /// The last stream reads to the end, so that the rows appended after the attributes were read are not lost.
+        String ranges_attribute;
+        if (!key_parts.empty())
+        {
+            YTsaurusKeyRanges part;
+            part.ranges.push_back(key_parts[i]);
+            ranges_attribute = buildYTsaurusRangesAttribute(&part);
+        }
+        else if (pipes_num == 1)
+            ranges_attribute = buildYTsaurusRangesAttribute(key_ranges);
+        else
+            ranges_attribute = buildYTsaurusRangesAttribute(
+                key_ranges, i * rows_batch_count, i + 1 == pipes_num ? std::nullopt : std::optional<UInt64>((i + 1) * rows_batch_count));
         auto client_for_source = std::make_shared<YTsaurusClient>(*client);
-        pipes.emplace_back(std::make_shared<YTsaurusTableSourceStaticTable>(
+        auto source = std::make_shared<YTsaurusTableSourceStaticTable>(
             client_for_source,
             cypress_path,
-            std::make_pair(row_from, row_to),
+            YTsaurusReadTableSettings{
+                .columns_attribute = columns_attribute,
+                .ranges_attribute = std::move(ranges_attribute),
+                .format = read_format,
+                .transaction_id = transaction_id},
             source_options,
             sample_block,
-            max_block_size));
+            max_block_size);
+        if (opener)
+            source->setOpener(opener);
+        pipes.emplace_back(std::move(source));
     }
     auto pipe = Pipe::unitePipes(std::move(pipes));
     pipe.resize(pipes_num);
@@ -437,6 +676,22 @@ Pipe createPipeForDynamicTable(
 
 }
 
+YTsaurusResolvedTable YTsaurusSourceFactory::resolveTable(YTsaurusClientPtr client, const String & cypress_path, const YTsaurusSettings & settings)
+{
+    if (cypress_path.empty())
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Cypress path are empty for ytsarurus source factory.");
+
+    if (!settings[YTsaurusSetting::use_lock])
+        return {
+            .cypress_path = cypress_path,
+            .attributes = client->getNodeAttributes(cypress_path, /*transaction_id=*/ "", settings[YTsaurusSetting::metadata_read_from]),
+            .table_lock = nullptr};
+
+    auto table_lock = std::make_shared<YTsaurusTableLock>(
+        client, cypress_path, settings[YTsaurusSetting::transaction_timeout_ms].totalMilliseconds());
+    return {.cypress_path = table_lock->getNodePath(), .attributes = table_lock->getNodeAttributes(), .table_lock = table_lock};
+}
+
 Pipe YTsaurusSourceFactory::createPipe(
     YTsaurusClientPtr client,
     const String & table_cypress_path,
@@ -445,22 +700,22 @@ Pipe YTsaurusSourceFactory::createPipe(
     UInt64 max_block_size,
     UInt64 max_streams)
 {
-    if (table_cypress_path.empty())
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "Cypress path are empty for ytsarurus source factory.");
+    YTsaurusResolvedTable table = resolveTable(client, table_cypress_path, source_options.settings);
+    return createPipe(client, table, table_cypress_path, std::move(source_options), sample_block, max_block_size, max_streams);
+}
 
+Pipe YTsaurusSourceFactory::createPipe(
+    YTsaurusClientPtr client,
+    const YTsaurusResolvedTable & table,
+    const String & table_cypress_path,
+    YTsaurusTableSourceOptions source_options,
+    const SharedHeader & sample_block,
+    UInt64 max_block_size,
+    UInt64 max_streams)
+{
     const YTsaurusSettings & settings = source_options.settings;
-    String cypress_path;
-
-    if (settings[YTsaurusSetting::use_lock])
-    {
-        source_options.table_lock = std::make_shared<YTsaurusTableLock>(
-            client, table_cypress_path, settings[YTsaurusSetting::transaction_timeout_ms].totalMilliseconds());
-        cypress_path = source_options.table_lock->getNodePath();
-    }
-    else
-    {
-        cypress_path = table_cypress_path;
-    }
+    String cypress_path = table.cypress_path;
+    source_options.table_lock = table.table_lock;
 
     std::optional<YTsaurusClient::PaginationInfo> pagination;
     if (!source_options.lookup_input_block && settings[YTsaurusSetting::select_page_size])
@@ -473,15 +728,13 @@ Pipe YTsaurusSourceFactory::createPipe(
     if (settings[YTsaurusSetting::check_table_schema])
     {
         String reason;
-        if (!client->checkSchemaCompatibility(cypress_path, sample_block, reason, source_options.check_types_allow_nullable))
+        if (!YTsaurusClient::checkSchemaCompatibility(table.attributes, sample_block, reason, source_options.check_types_allow_nullable))
             throw Exception(ErrorCodes::INCORRECT_DATA, "ClickHouse table schema doesn't match with yt table. Reason: {}", reason);
     }
 
-    auto yt_node_type = pagination ? pagination->type : client->getNodeType(cypress_path);
-
-    if (yt_node_type == YTsaurusNodeType::STATIC_TABLE)
-        return createPipeForStaticTable(client, cypress_path, table_cypress_path, source_options, sample_block, max_block_size, max_streams);
-    else if (yt_node_type == YTsaurusNodeType::DYNAMIC_TABLE)
+    if (table.attributes.type == YTsaurusNodeType::STATIC_TABLE)
+        return createPipeForStaticTable(client, cypress_path, table_cypress_path, source_options, table.attributes.row_count, sample_block, max_block_size, max_streams);
+    else if (table.attributes.type == YTsaurusNodeType::DYNAMIC_TABLE)
         return createPipeForDynamicTable(
             client, cypress_path, source_options, sample_block, max_block_size, pagination ? &*pagination : nullptr);
     else

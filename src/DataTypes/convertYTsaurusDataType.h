@@ -8,7 +8,7 @@
 namespace DB
 {
 DataTypePtr convertYTSchema(const Poco::JSON::Object::Ptr & json);
-DataTypePtr convertYTPrimitiveType(const String & data_type, bool type_v3);
+DataTypePtr convertYTPrimitiveType(const String & data_type);
 DataTypePtr convertYTTypeV3(const Poco::JSON::Object::Ptr & json);
 
 DataTypePtr convertYTItemType(const Poco::Dynamic::Var & item);

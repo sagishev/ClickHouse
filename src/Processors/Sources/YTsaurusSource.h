@@ -6,13 +6,18 @@
 #include <Interpreters/Context_fwd.h>
 #include <Processors/ISource.h>
 #include <Core/YTsaurus/YTsaurusClient.h>
+#include <Processors/Formats/IInputFormat.h>
 #include <Processors/Formats/Impl/JSONEachRowRowInputFormat.h>
 #include <Storages/YTsaurus/YTsaurusSettings.h>
 #include <QueryPipeline/Pipe.h>
 #include <algorithm>
 #include <cstddef>
+#include <functional>
+#include <future>
+#include <mutex>
 #include <optional>
 #include <memory>
+#include <vector>
 
 namespace DB
 {
@@ -39,29 +44,83 @@ struct YTsaurusTableSourceOptions
     YTsaurusTableLockPtr table_lock = nullptr;
     bool check_types_allow_nullable = false;
     ThrottlerPtr lookup_throttler = nullptr;
+    String read_table_columns_attr = "";
+    std::optional<YTsaurusKeyRanges> read_table_key_ranges = std::nullopt;
+    /// Makes a static table source read a sequence of tasks instead of one range: it fills the path and the settings of
+    /// the next `read_table`, or returns false when there are no more tasks. Used on the nodes of `ytsaurusCluster`.
+    std::function<bool(String & cypress_path, YTsaurusReadTableSettings & read_table_settings)> next_read_task = nullptr;
+};
+
+/// Opens the first `read_table` of every stream of one read at once, in background, on the first `generate` of any of
+/// them. Opening a `read_table` waits for the masters of YTsaurus (about 100 ms on a loaded cluster), and the query can
+/// have fewer threads than streams (the fair share of the CPU slots): then the streams would wait one after another.
+class YTsaurusStreamsOpener
+{
+public:
+    struct Stream
+    {
+        /// False when the stream got no task of `ytsaurusCluster`.
+        bool has_task = false;
+        String cypress_path;
+        YTsaurusReadTableSettings read_table_settings;
+        ReadBufferPtr read_buffer;
+        std::unique_ptr<OpenTelemetry::ManualSpan> read_span;
+    };
+    using Open = std::function<Stream()>;
+
+    /// While the pipeline is built. Returns the index of the stream.
+    size_t add(Open open);
+
+    /// Starts opening all the streams if it is the first call, and waits for the stream `index`.
+    Stream take(size_t index);
+
+    /// Waits for the streams that are being opened: their jobs use the callbacks of the query.
+    ~YTsaurusStreamsOpener();
+
+private:
+    std::mutex mutex;
+    std::vector<Open> opens;
+    std::vector<std::future<Stream>> streams;
 };
 
 class YTsaurusTableSourceStaticTable final : public ISource
 {
 public:
     YTsaurusTableSourceStaticTable(
-        YTsaurusClientPtr client_, const String & cypress_path, std::pair<size_t, size_t> rows_range_, const YTsaurusTableSourceOptions & source_options_, const SharedHeader & sample_block_, const UInt64 & max_block_size_);
+        YTsaurusClientPtr client_, const String & cypress_path, const YTsaurusReadTableSettings & read_table_settings_, const YTsaurusTableSourceOptions & source_options_, const SharedHeader & sample_block_, const UInt64 & max_block_size_);
     ~YTsaurusTableSourceStaticTable() override = default;
 
     String getName() const override { return "YTsaurusTableSourceStaticTable"; }
 
+    /// The first `read_table` of this source is opened by `opener` together with the ones of the other sources.
+    void setOpener(std::shared_ptr<YTsaurusStreamsOpener> opener_);
+
 private:
     Chunk generate() override;
+    Chunk generateJson();
+    Chunk generateArrow();
+    bool takeReadTask();
+    bool takeOpenedStream();
 
     YTsaurusClientPtr client;
-    const String cypress_path;
-    std::pair<size_t, size_t> rows_range;
+    /// Not const: with `next_read_task` every task replaces them.
+    String cypress_path;
+    YTsaurusReadTableSettings read_table_settings;
     const YTsaurusTableSourceOptions source_options;
     const SharedHeader sample_block;
     const UInt64 max_block_size;
 
     std::unique_ptr<JSONEachRowRowInputFormat> json_row_format;
+    std::unique_ptr<IInputFormat> arrow_input_format;
     ReadBufferPtr read_buffer;
+    std::unique_ptr<OpenTelemetry::ManualSpan> read_span;
+    size_t read_rows = 0;
+    /// With `next_read_task`: whether a task is being read, and how many were taken.
+    bool reading_task = false;
+    size_t read_tasks = 0;
+
+    std::shared_ptr<YTsaurusStreamsOpener> opener;
+    size_t opener_index = 0;
 };
 
 class YTsaurusTableSourceDynamicTableSelect final : public ISource
@@ -148,10 +207,28 @@ private:
     std::unique_ptr<JSONEachRowRowInputFormat> json_row_format;
 };
 
+struct YTsaurusResolvedTable
+{
+    String cypress_path;
+    YTsaurusNodeAttributes attributes;
+    YTsaurusTableLockPtr table_lock;
+};
+
 struct YTsaurusSourceFactory
 {
+    static YTsaurusResolvedTable resolveTable(YTsaurusClientPtr client, const String & cypress_path, const YTsaurusSettings & settings);
+
     static Pipe
     createPipe(YTsaurusClientPtr client, const String & cypress_path, YTsaurusTableSourceOptions source_options, const SharedHeader & sample_block, UInt64 max_block_size, UInt64 max_streams);
+
+    static Pipe createPipe(
+        YTsaurusClientPtr client,
+        const YTsaurusResolvedTable & table,
+        const String & table_cypress_path,
+        YTsaurusTableSourceOptions source_options,
+        const SharedHeader & sample_block,
+        UInt64 max_block_size,
+        UInt64 max_streams);
 };
 
 }

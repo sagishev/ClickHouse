@@ -28,6 +28,7 @@ void registerTableFunctionMongoDB(TableFunctionFactory & factory);
 #endif
 #if USE_YTSAURUS
 void registerTableFunctionYTsaurus(TableFunctionFactory & factory);
+void registerTableFunctionYTsaurusCluster(TableFunctionFactory & factory);
 #endif
 void registerTableFunctionRedis(TableFunctionFactory & factory);
 void registerTableFunctionBigQuery(TableFunctionFactory & factory);

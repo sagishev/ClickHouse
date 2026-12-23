@@ -1,4 +1,5 @@
 #pragma once
+
 #include "config.h"
 
 #if USE_YTSAURUS
@@ -10,6 +11,7 @@
 #include <Core/Types.h>
 #include <IO/ReadBuffer.h>
 #include <Common/Logger.h>
+#include <Common/OpenTelemetryTraceContext.h>
 #include <Common/SecretString.h>
 #include <Common/logger_useful.h>
 #include <Interpreters/Context_fwd.h>
@@ -43,6 +45,23 @@ enum class YTsaurusNodeType : uint8_t
     ANOTHER,
 };
 
+struct YTsaurusNodeAttributes
+{
+    String id;
+    UInt64 revision = 0;
+    YTsaurusNodeType type = YTsaurusNodeType::ANOTHER;
+    Poco::JSON::Object::Ptr schema;
+    size_t row_count = 0;
+    UInt64 data_weight = 0;
+};
+
+struct YTsaurusLockResult
+{
+    String lock_id;
+    String node_id;
+    UInt64 revision = 0;
+};
+
 class YTsaurusClient : private boost::noncopyable
 {
 public:
@@ -53,7 +72,7 @@ public:
     {
         VectorWithMemoryTracking<String> http_proxy_urls;
         SecretString oauth_token;
-        String api_version = "v3";
+        String api_version = "v4";
         bool encode_utf8 = false;
         bool enable_heavy_proxy_redirection = true;
     };
@@ -67,7 +86,9 @@ public:
 
     const ConnectionInfo & getConnectionInfo() { return connection_info; }
 
-    ReadBufferPtr readTable(const String & cypress_path, const std::pair<size_t, size_t> & rows_range);
+    ReadBufferPtr readTable(const String & cypress_path, const YTsaurusReadTableSettings & settings);
+
+    static std::vector<String> getSortedKeyColumnNames(const YTsaurusNodeAttributes & attributes);
 
     ReadBufferPtr lookupRows(const String & cypress_path, const Block & lookup_block_input, ThrottlerPtr lookup_throttler = nullptr);
 
@@ -98,15 +119,27 @@ public:
 
     PaginationInfo getPaginationInfo(const String & path);
 
+    /// `read_from`: see `YTsaurusGetQuery::buildParameters`; empty means the YTsaurus default.
+    YTsaurusNodeAttributes getNodeAttributes(const String & cypress_path, const String & transaction_id = "", const String & read_from = "");
+
+    std::pair<YTsaurusLockResult, YTsaurusNodeAttributes> lockAndGetNodeAttributes(const String & cypress_path, const String & transaction_id);
+
     String startTx(size_t timeout_ms);
 
     void commitTx(const String & transaction_id);
 
-    String getNodeIdFromLock(const String & lock_id);
+    struct TablePartition
+    {
+        /// The `ranges=[...]` YPath attribute of the partition, in YSON, ready for `read_table`.
+        String ranges_attribute;
+        UInt64 data_weight = 0;
+        UInt64 row_count = 0;
+    };
 
-    String lock(const String & cypress_path, const String & transaction_id);
-
-    size_t getTableNumberOfRows(const String& table_path);
+    /// `partition_tables` of one table. `rich_path` is a YSON path with attributes (`<columns=[...];ranges=[...]>"#id"`).
+    /// The ranges of the result keep the exact YSON types (e.g. `uint64` key bounds), so they can be read as they are.
+    std::vector<TablePartition> partitionTable(
+        const String & rich_path, UInt64 data_weight_per_partition, UInt64 max_partition_count, const String & transaction_id);
 
     struct SchemaDescription
     {
@@ -114,21 +147,23 @@ public:
         UnorderedMapWithMemoryTracking<String, DataTypePtr> columns;
     };
 
-    SchemaDescription getTableSchema(const String & cypress_path);
+    static SchemaDescription getTableSchema(const YTsaurusNodeAttributes & attributes);
 
-    bool checkSchemaCompatibility(const String & table_path, const SharedHeader & sample_block, String & reason, bool allow_nullable);
+    static bool checkSchemaCompatibility(const YTsaurusNodeAttributes & attributes, const SharedHeader & sample_block, String & reason, bool allow_nullable);
 private:
+    static YTsaurusNodeAttributes parseNodeAttributes(const Poco::JSON::Object::Ptr & attributes);
+
     Poco::JSON::Object::Ptr getNodeMetadata(const String & cypress_path);
 
-    YTsaurusNodeType getNodeTypeFromAttributes(const Poco::JSON::Object::Ptr & json_ptr);
-
-    Poco::Dynamic::Var getMetadata(const String & path);
+    Poco::Dynamic::Var executeStructuredQuery(YTsaurusQueryPtr query);
 
 
     ReadBufferPtr createQueryRWBuffer(
         const URI & uri,
         ReadWriteBufferFromHTTP::OutStreamCallback out_callback,
         const std::string & http_method,
+        YTsaurusReadTableFormat output_format = YTsaurusReadTableFormat::Json,
+        const String & parameters_header = "",
         std::string_view yson_parameters = {});
     /// `request_throttler` (if set) is consumed once per actual HTTP attempt, i.e. also for every retry against
     /// another http proxy, so a configured requests-per-second limit holds under proxy failover as well.
@@ -145,7 +180,6 @@ private:
     /// so a single `YTsaurusClient` can be used by several threads at once. This index is only a round-robin hint
     /// for proxy selection, but it must still be accessed atomically to avoid a data race.
     std::atomic<size_t> recently_used_url_index = 0;
-    constexpr static String LOCKS_STORAGE_CYPRESS_PATH = "//sys/locks";
 };
 
 using YTsaurusClientPtr = std::shared_ptr<YTsaurusClient>;
@@ -158,12 +192,24 @@ public:
     {
         return node_cypress_path;
     }
+    [[nodiscard]] const YTsaurusNodeAttributes & getNodeAttributes() const
+    {
+        return node_attributes;
+    }
+
+    /// The transaction that holds the snapshot lock. Reading under it sees the locked version of the table.
+    [[nodiscard]] const String & getTransactionId() const
+    {
+        return transaction_id;
+    }
     ~YTsaurusTableLock();
 private:
     YTsaurusClientPtr client;
     String transaction_id;
     String lock_id;
     String node_cypress_path;
+    YTsaurusNodeAttributes node_attributes;
+    OpenTelemetry::TracingContextOnThread trace_context;
 };
 
 using YTsaurusTableLockPtr = std::shared_ptr<YTsaurusTableLock>;

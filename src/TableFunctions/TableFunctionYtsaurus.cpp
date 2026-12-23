@@ -1,6 +1,7 @@
 #include "config.h"
 
 #if USE_YTSAURUS
+#include <TableFunctions/TableFunctionYtsaurus.h>
 #include <Storages/YTsaurus/StorageYTsaurus.h>
 
 #include <Common/Exception.h>
@@ -32,32 +33,12 @@ namespace Setting
     extern const SettingsBool enable_ytsaurus_table_function;
 }
 
-namespace
+void TableFunctionYTsaurus::checkEnabled(const ContextPtr & context)
 {
-
-class TableFunctionYTsaurus : public ITableFunction
-{
-public:
-    static constexpr auto name = "ytsaurus";
-
-    std::string getName() const override { return name; }
-
-private:
-    StoragePtr executeImpl(
-        const ASTPtr & ast_function,
-        ContextPtr context,
-        const std::string & table_name,
-        ColumnsDescription cached_columns,
-        bool is_insert_query) const override;
-
-    const char * getStorageEngineName() const override { return "YTsaurus"; }
-
-    ColumnsDescription getActualTableStructure(ContextPtr context, bool is_insert_query) const override;
-    void parseArguments(const ASTPtr & ast_function, ContextPtr context) override;
-
-    std::shared_ptr<YTsaurusStorageConfiguration> configuration;
-    String structure;
-};
+    if (!context->getSettingsRef()[Setting::enable_ytsaurus_table_function])
+            throw Exception(ErrorCodes::UNKNOWN_FUNCTION, "Table function ytsaurus is experimental. "
+                "Set `enable_ytsaurus_table_function` setting to enable it");
+}
 
 StoragePtr TableFunctionYTsaurus::executeImpl(
     const ASTPtr & /*ast_function*/,
@@ -66,9 +47,7 @@ StoragePtr TableFunctionYTsaurus::executeImpl(
     ColumnsDescription /*cached_columns*/,
     bool is_insert_query) const
 {
-    if (!context->getSettingsRef()[Setting::enable_ytsaurus_table_function])
-            throw Exception(ErrorCodes::UNKNOWN_FUNCTION, "Table function ytsaurus is experimental. "
-                "Set `enable_ytsaurus_table_function` setting to enable it");
+    checkEnabled(context);
 
     auto columns = getActualTableStructure(context, is_insert_query);
     auto storage = std::make_shared<StorageYTsaurus>(
@@ -91,7 +70,11 @@ void TableFunctionYTsaurus::parseArguments(const ASTPtr & ast_function, ContextP
     /// A copy, since `CREATE TABLE ... AS ytsaurus(...)` stores this call as the definition of the table, which must keep the
     /// SETTINGS argument removed below.
     ASTs args = func_args.arguments->children;
+    parseArgumentsImpl(args, context);
+}
 
+void TableFunctionYTsaurus::parseArgumentsImpl(ASTs & args, const ContextPtr & context)
+{
     YTsaurusSettings yt_settings;
 
     for (auto it = args.begin(); it != args.end(); ++it)
@@ -126,8 +109,6 @@ void TableFunctionYTsaurus::parseArguments(const ASTPtr & ast_function, ContextP
             "or with 2 parameters: ytsaurus(named_collections, structure)."
         );
     }
-}
-
 }
 
 void registerTableFunctionYTsaurus(TableFunctionFactory & factory)

@@ -8,6 +8,7 @@
 #include <Formats/formatBlock.h>
 #include <Core/Block.h>
 #include <Formats/FormatFactory.h>
+#include <Interpreters/ClientInfo.h>
 #include <Interpreters/Context.h>
 #include <Common/HTTPHeaderFilter.h>
 #include <Common/StringUtils.h>
@@ -23,8 +24,11 @@
 
 
 #include <algorithm>
+#include <chrono>
 #include <memory>
+#include <mutex>
 #include <ranges>
+#include <unordered_map>
 #include <utility>
 
 
@@ -40,7 +44,11 @@ namespace ErrorCodes
     extern const int INCORRECT_DATA;
     extern const int ALL_CONNECTION_TRIES_FAILED;
     extern const int LOGICAL_ERROR;
+    extern const int RECEIVED_ERROR_FROM_REMOTE_IO_SERVER;
 }
+
+static const std::vector<String> TABLE_ATTRIBUTES_TO_FETCH = {"id", "type", "dynamic", "schema", "row_count", "data_weight", "revision"};
+static constexpr size_t MAX_TRACE_PARAMETERS_SIZE = 16384;
 
 namespace Setting
 {
@@ -50,6 +58,20 @@ namespace Setting
 static String authorizationHeaderValue(std::string_view oauth_token)
 {
     return fmt::format("OAuth {}", oauth_token);
+}
+
+String ytsaurusReadTableFormatName(YTsaurusReadTableFormat format)
+{
+    switch (format)
+    {
+        case YTsaurusReadTableFormat::Json:
+            return "json";
+        case YTsaurusReadTableFormat::Arrow:
+            return "arrow";
+        case YTsaurusReadTableFormat::JsonWithTypes:
+            return "json_with_types";
+    }
+    throw Exception(ErrorCodes::LOGICAL_ERROR, "Unexpected YTsaurus read_table format: {}", static_cast<int>(format));
 }
 
 YTsaurusClient::YTsaurusClient(ContextPtr context_, const ConnectionInfo & connection_info_)
@@ -71,21 +93,17 @@ YTsaurusClient::YTsaurusClient(const YTsaurusClient & other)
 {
 }
 
-ReadBufferPtr YTsaurusClient::readTable(const String & cypress_path, const std::pair<size_t, size_t> & rows_range)
+ReadBufferPtr YTsaurusClient::readTable(const String & cypress_path, const YTsaurusReadTableSettings & settings)
 {
-    YTsaurusQueryPtr read_table_query(new YTsaurusReadTableQuery(cypress_path, rows_range));
+    YTsaurusQueryPtr read_table_query(new YTsaurusReadTableQuery(cypress_path, settings));
     return executeQuery(read_table_query);
 }
 
 String YTsaurusClient::startTx(size_t timeout_ms)
 {
     YTsaurusQueryPtr start_tx_query(new YTsaurusStartTxQuery(timeout_ms));
-    auto read_buff = executeQuery(start_tx_query);
-    String res;
-    // Generally the result of each YTsaurus query should be json.
-    // But... for start_tx query the result always double quoted string.
-    readDoubleQuotedString(res, *read_buff);
-    return res;
+    Poco::JSON::Object::Ptr result = executeStructuredQuery(start_tx_query).extract<Poco::JSON::Object::Ptr>();
+    return result->getValue<String>("transaction_id");
 }
 
 void YTsaurusClient::commitTx(const String & transaction_id)
@@ -94,50 +112,173 @@ void YTsaurusClient::commitTx(const String & transaction_id)
     executeQuery(commit_tx_query);
 }
 
-String YTsaurusClient::lock(const String & cypress_path, const String & transaction_id)
+namespace
 {
-    YTsaurusQueryPtr lock_query(new YTsaurusLockQuery(cypress_path, transaction_id));
-    auto read_buff = executeQuery(lock_query);
-    String res;
-    // Generally the result of each YTsaurus query should be json.
-    // But... for start_tx query the result always double quoted string.
-    readDoubleQuotedString(res, *read_buff);
-    return res;
+
+/// Converts a value of the JSON format with `annotate_with_types=%true;stringify=%true` back to YSON text:
+/// a scalar is `{"$type": "uint64", "$value": "5"}`, a node with attributes is `{"$attributes": {...}, "$value": ...}`
+/// and an entity is `null`.
+String typedJsonToYson(const Poco::Dynamic::Var & value)
+{
+    if (value.isEmpty())
+        return "#";
+
+    if (value.type() == typeid(Poco::JSON::Array::Ptr))
+    {
+        String out = "[";
+        for (const Poco::Dynamic::Var & item : *value.extract<Poco::JSON::Array::Ptr>())
+            out += typedJsonToYson(item) + ";";
+        return out + "]";
+    }
+
+    if (value.type() != typeid(Poco::JSON::Object::Ptr))
+        return ysonQuote(value.toString());
+
+    const Poco::JSON::Object::Ptr & object = value.extract<Poco::JSON::Object::Ptr>();
+    auto map_items = [](const Poco::JSON::Object::Ptr & map)
+    {
+        String out;
+        for (const auto & [key, item] : *map)
+            out += fmt::format("{}={};", ysonQuote(key), typedJsonToYson(item));
+        return out;
+    };
+
+    if (!object->has("$value"))
+        return "{" + map_items(object) + "}";
+
+    String attributes;
+    if (object->has("$attributes"))
+        attributes = "<" + map_items(object->getObject("$attributes")) + ">";
+
+    const Poco::Dynamic::Var & inner = object->get("$value");
+    if (!object->has("$type"))
+        return attributes + typedJsonToYson(inner);
+
+    const String type = object->getValue<String>("$type");
+    const String text = inner.toString();
+    if (type == "string")
+        return attributes + ysonQuote(text);
+    if (type == "int64" || type == "double")
+        return attributes + text;
+    if (type == "uint64")
+        return attributes + text + "u";
+    if (type == "boolean")
+        return attributes + (text == "true" ? "%true" : "%false");
+    throw Exception(ErrorCodes::INCORRECT_DATA, "Unexpected YTsaurus value type `{}` in a typed JSON response", type);
 }
 
-String YTsaurusClient::getNodeIdFromLock(const String & lock_id)
+}
+
+std::vector<YTsaurusClient::TablePartition> YTsaurusClient::partitionTable(
+    const String & rich_path, UInt64 data_weight_per_partition, UInt64 max_partition_count, const String & transaction_id)
 {
-    String lock_metadata_path = fmt::format("{}/{}/@node_id", LOCKS_STORAGE_CYPRESS_PATH, lock_id);
-    YTsaurusQueryPtr get_query(new YTsaurusGetQuery(lock_metadata_path));
-    auto read_buff = executeQuery(get_query);
-    String res;
-    readDoubleQuotedString(res, *read_buff);
-    return res;
+    YTsaurusQueryPtr query(new YTsaurusPartitionTablesQuery(rich_path, data_weight_per_partition, max_partition_count, transaction_id));
+    Poco::JSON::Object::Ptr result = executeStructuredQuery(query).extract<Poco::JSON::Object::Ptr>();
+    Poco::JSON::Array::Ptr partitions = result->getArray("partitions");
+    if (!partitions)
+        throw Exception(ErrorCodes::INCORRECT_DATA, "Unexpected YTsaurus partition_tables response for {}", rich_path);
+
+    auto statistic = [](const Poco::JSON::Object::Ptr & statistics, const String & name) -> UInt64
+    {
+        if (!statistics || !statistics->has(name))
+            return 0;
+        const Poco::Dynamic::Var & item = statistics->get(name);
+        if (item.type() == typeid(Poco::JSON::Object::Ptr))
+            return std::stoull(item.extract<Poco::JSON::Object::Ptr>()->getValue<String>("$value"));
+        return item.convert<UInt64>();
+    };
+
+    std::vector<TablePartition> out;
+    out.reserve(partitions->size());
+    for (const Poco::Dynamic::Var & partition_var : *partitions)
+    {
+        const Poco::JSON::Object::Ptr & partition = partition_var.extract<Poco::JSON::Object::Ptr>();
+        Poco::JSON::Array::Ptr table_ranges = partition->getArray("table_ranges");
+        if (!table_ranges || table_ranges->size() != 1)
+            throw Exception(ErrorCodes::INCORRECT_DATA, "Unexpected `table_ranges` in a YTsaurus partition_tables response for {}", rich_path);
+
+        Poco::JSON::Object::Ptr table_range = table_ranges->getObject(0);
+        Poco::JSON::Object::Ptr attributes = table_range->has("$attributes") ? table_range->getObject("$attributes") : nullptr;
+        if (!attributes || !attributes->has("ranges"))
+            throw Exception(ErrorCodes::INCORRECT_DATA, "No `ranges` in a YTsaurus partition_tables response for {}", rich_path);
+
+        Poco::JSON::Object::Ptr statistics = partition->has("aggregate_statistics") ? partition->getObject("aggregate_statistics") : nullptr;
+        out.push_back({
+            .ranges_attribute = "ranges=" + typedJsonToYson(attributes->get("ranges")),
+            .data_weight = statistic(statistics, "data_weight"),
+            .row_count = statistic(statistics, "row_count"),
+        });
+    }
+    return out;
 }
 
 YTsaurusNodeType YTsaurusClient::getNodeType(const String & cypress_path)
 {
-    auto json_ptr = getNodeMetadata(cypress_path);
-    return getNodeTypeFromAttributes(json_ptr);
+    return getNodeAttributes(cypress_path).type;
 }
 
-
-YTsaurusNodeType YTsaurusClient::getNodeTypeFromAttributes(const Poco::JSON::Object::Ptr & json_ptr)
+YTsaurusNodeAttributes YTsaurusClient::parseNodeAttributes(const Poco::JSON::Object::Ptr & attributes)
 {
-    if (!json_ptr->has("type"))
+    if (!attributes->has("type"))
         throw Exception(ErrorCodes::INCORRECT_DATA, "Incorrect json with yt attributes, no field 'type'.");
 
-    if (json_ptr->getValue<String>("type") == "table" || json_ptr->getValue<String>("type") == "replicated_table")
+    YTsaurusNodeAttributes result;
+    const String type = attributes->getValue<String>("type");
+    if (type == "table" || type == "replicated_table")
     {
-        if (!json_ptr->has("dynamic"))
+        if (!attributes->has("dynamic"))
             throw Exception(ErrorCodes::INCORRECT_DATA, "Incorrect json with yt attributes, no field 'dynamic'.");
+        result.type = attributes->getValue<bool>("dynamic") ? YTsaurusNodeType::DYNAMIC_TABLE : YTsaurusNodeType::STATIC_TABLE;
+    }
+    if (attributes->has("id"))
+        result.id = attributes->getValue<String>("id");
+    if (attributes->has("revision"))
+        result.revision = attributes->getValue<UInt64>("revision");
+    if (attributes->has("row_count"))
+        result.row_count = attributes->getValue<size_t>("row_count");
+    if (attributes->has("data_weight"))
+        result.data_weight = attributes->getValue<UInt64>("data_weight");
+    if (attributes->has("schema"))
+        result.schema = attributes->getObject("schema");
+    return result;
+}
 
-        return json_ptr->getValue<bool>("dynamic") ? YTsaurusNodeType::DYNAMIC_TABLE : YTsaurusNodeType::STATIC_TABLE;
-    }
-    else
+YTsaurusNodeAttributes YTsaurusClient::getNodeAttributes(const String & cypress_path, const String & transaction_id, const String & read_from)
+{
+    YTsaurusQueryPtr get_query(new YTsaurusGetQuery(cypress_path, TABLE_ATTRIBUTES_TO_FETCH, transaction_id, read_from));
+    Poco::JSON::Object::Ptr result = executeStructuredQuery(get_query).extract<Poco::JSON::Object::Ptr>();
+    return parseNodeAttributes(result->getObject("value")->getObject("$attributes"));
+}
+
+std::pair<YTsaurusLockResult, YTsaurusNodeAttributes> YTsaurusClient::lockAndGetNodeAttributes(const String & cypress_path, const String & transaction_id)
+{
+    YTsaurusQueryPtr batch_query(new YTsaurusExecuteBatchQuery({
+        buildSnapshotLockRequest(cypress_path, transaction_id),
+        buildGetRequest(cypress_path, TABLE_ATTRIBUTES_TO_FETCH),
+    }));
+    Poco::JSON::Object::Ptr batch = executeStructuredQuery(batch_query).extract<Poco::JSON::Object::Ptr>();
+    Poco::JSON::Array::Ptr results = batch->getArray("results");
+    if (!results || results->size() != 2)
+        throw Exception(ErrorCodes::INCORRECT_DATA, "Unexpected YTsaurus execute_batch response for {}", cypress_path);
+
+    std::vector<Poco::JSON::Object::Ptr> outputs;
+    for (size_t index = 0; index < results->size(); ++index)
     {
-        return YTsaurusNodeType::ANOTHER;
+        Poco::JSON::Object::Ptr result = results->getObject(static_cast<unsigned>(index));
+        if (result->has("error"))
+        {
+            throw Exception(ErrorCodes::RECEIVED_ERROR_FROM_REMOTE_IO_SERVER, "YTsaurus request for {} failed: {}",
+                cypress_path, result->getObject("error")->stringify());
+        }
+        outputs.push_back(result->getObject("output"));
     }
+
+    YTsaurusLockResult lock_result{
+        .lock_id = outputs[0]->getValue<String>("lock_id"),
+        .node_id = outputs[0]->getValue<String>("node_id"),
+        .revision = outputs[0]->getValue<UInt64>("revision"),
+    };
+    return {lock_result, parseNodeAttributes(outputs[1]->getObject("value")->getObject("$attributes"))};
 }
 
 ReadBufferPtr YTsaurusClient::selectRows(
@@ -182,18 +323,25 @@ ReadBufferPtr YTsaurusClient::executeQuery(const YTsaurusQueryPtr & query, const
     {
         size_t url_index = (recently_used_url_index.load(std::memory_order_relaxed) + num_try) % connection_info.http_proxy_urls.size();
         URI host_for_request(connection_info.http_proxy_urls[url_index].c_str());
+        OpenTelemetry::SpanHolder span(fmt::format("YTsaurus::{}", query->getQueryName()), OpenTelemetry::SpanKind::CLIENT);
         try
         {
             if (connection_info.enable_heavy_proxy_redirection && query->isHeavyQuery())
                 host_for_request = getHeavyProxyURI(host_for_request);
+            span.addAttribute("yt.proxy", host_for_request.getHost());
 
             const auto api_version = query->getApiVersion().value_or(connection_info.api_version);
             host_for_request.setPath(fmt::format("/api/{}/{}", api_version, query->getQueryName()));
 
+            String trace_parameters = query->getParametersHeader();
             for (const auto & query_param : query->getQueryParameters())
             {
                 host_for_request.addQueryParameter(query_param.name, query_param.value);
+                trace_parameters += fmt::format("{}{}={}", trace_parameters.empty() ? "" : " ", query_param.name, query_param.value);
             }
+            if (trace_parameters.size() > MAX_TRACE_PARAMETERS_SIZE)
+                trace_parameters = trace_parameters.substr(0, MAX_TRACE_PARAMETERS_SIZE) + "...";
+            span.addAttribute("yt.parameters", trace_parameters);
             LOG_TRACE(log, "URI {} , query type {}", host_for_request.toString(), query->getQueryName());
 
             /// `throttle` returns true only when the request was actually blocked (slept) to conform to the rate limit,
@@ -201,12 +349,29 @@ ReadBufferPtr YTsaurusClient::executeQuery(const YTsaurusQueryPtr & query, const
             if (request_throttler && request_throttler->throttle(1))
                 ProfileEvents::increment(ProfileEvents::YTsaurusLookupThrottled);
 
-            auto buf = createQueryRWBuffer(host_for_request, out_callback, query->getHTTPMethod(), query->getYsonParameters());
+            auto buf = createQueryRWBuffer(
+                host_for_request, out_callback, query->getHTTPMethod(), query->getOutputFormat(), query->getParametersHeader(),
+                query->getYsonParameters());
             recently_used_url_index.store(url_index, std::memory_order_relaxed);
             return buf;
         }
+        catch (const HTTPException & e)
+        {
+            /// A 4xx answer (no such node, bad request, access denied) would be the same from any other proxy, so report it as is.
+            /// 429 is the proxy's own request queue overflow, another proxy may accept the request.
+            span.addAttribute(e);
+            const auto status = e.getHTTPStatus();
+            if (status >= Poco::Net::HTTPResponse::HTTP_BAD_REQUEST && status < Poco::Net::HTTPResponse::HTTP_INTERNAL_SERVER_ERROR
+                && status != Poco::Net::HTTPResponse::HTTP_TOO_MANY_REQUESTS)
+                throw;
+
+            last_error = scrubRequestCredentials(e.displayText(), host_for_request.toString(), {String(connection_info.oauth_token)});
+            LOG_WARNING(log, "Error while creating connection with {}, will try to use another http proxy if there are any. Exception: {}",
+                connection_info.http_proxy_urls[url_index], last_error);
+        }
         catch (const Exception & e)
         {
+            span.addAttribute(e);
             last_error = scrubRequestCredentials(e.displayText(), host_for_request.toString(), {String(connection_info.oauth_token)});
             LOG_WARNING(log, "Error while creating connection with {}, will try to use another http proxy if there are any. Exception: {}",
                 connection_info.http_proxy_urls[url_index], last_error);
@@ -215,45 +380,129 @@ ReadBufferPtr YTsaurusClient::executeQuery(const YTsaurusQueryPtr & query, const
     throw Exception(ErrorCodes::ALL_CONNECTION_TRIES_FAILED, "All YTsaurus HTTP proxy attempts failed: {}", last_error);
 }
 
+namespace
+{
+
+/// The heavy proxies of each `/hosts` URL, shared by all the queries for a few seconds: the streams of the queries take
+/// them in turn, so that the heavy reads of a query spread over all the proxies instead of the first of the list.
+struct HeavyProxies
+{
+    std::chrono::steady_clock::time_point updated;
+    std::vector<String> hosts;
+};
+
+constexpr auto HEAVY_PROXIES_TTL = std::chrono::seconds(5);
+std::mutex heavy_proxies_mutex;
+std::unordered_map<String, HeavyProxies> heavy_proxies;
+std::atomic<size_t> next_heavy_proxy = 0;
+
+}
+
 YTsaurusClient::URI YTsaurusClient::getHeavyProxyURI(const URI& uri)
 {
     URI list_of_proxies_uri(uri);
     list_of_proxies_uri.setPath("/hosts");
+    const String key = list_of_proxies_uri.toString();
 
-    LOG_TRACE(log, "Get list of heavy proxies from path {}", list_of_proxies_uri.toString());
-    auto buf = createQueryRWBuffer(list_of_proxies_uri, nullptr, "GET");
+    std::vector<String> hosts;
+    {
+        std::lock_guard lock(heavy_proxies_mutex);
+        auto it = heavy_proxies.find(key);
+        if (it != heavy_proxies.end() && std::chrono::steady_clock::now() - it->second.updated < HEAVY_PROXIES_TTL)
+            hosts = it->second.hosts;
+    }
 
-    // Make sure that there are no recursive calls
-    String json_str;
-    readJSONArrayInto(json_str, *buf);
+    if (!hosts.empty())
+        LOG_TRACE(log, "Get list of heavy proxies from path {}: cached", key);
+    else
+    {
+        OpenTelemetry::SpanHolder span("YTsaurus::hosts", OpenTelemetry::SpanKind::CLIENT);
+        LOG_TRACE(log, "Get list of heavy proxies from path {}", key);
+        auto buf = createQueryRWBuffer(list_of_proxies_uri, nullptr, "GET");
 
-    Poco::JSON::Parser parser;
-    auto list_of_proxies = parser.parse(json_str).extract<Poco::JSON::Array::Ptr>();
-    if (!list_of_proxies || !list_of_proxies->size())
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "Can't take the list of heavy proxies.");
+        // Make sure that there are no recursive calls
+        String json_str;
+        readJSONArrayInto(json_str, *buf);
+
+        Poco::JSON::Parser parser;
+        auto list_of_proxies = parser.parse(json_str).extract<Poco::JSON::Array::Ptr>();
+        if (!list_of_proxies || !list_of_proxies->size())
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Can't take the list of heavy proxies.");
+        for (size_t i = 0; i < list_of_proxies->size(); ++i)
+            hosts.push_back(list_of_proxies->getElement<std::string>(static_cast<unsigned>(i)));
+
+        std::lock_guard lock(heavy_proxies_mutex);
+        heavy_proxies[key] = HeavyProxies{.updated = std::chrono::steady_clock::now(), .hosts = hosts};
+    }
 
     URI host;
     host.setScheme(uri.getScheme());
-    host.setAuthority(list_of_proxies->getElement<std::string>(0));
+    host.setAuthority(hosts[next_heavy_proxy.fetch_add(1, std::memory_order_relaxed) % hosts.size()]);
     return host;
 }
 
+
+static void appendOutputFormatHeaders(HTTPHeaderEntries & http_headers, YTsaurusReadTableFormat output_format, bool encode_utf8)
+{
+    switch (output_format)
+    {
+        case YTsaurusReadTableFormat::Json:
+        {
+            const std::string output_params = fmt::format("<uuid_mode=text_yql;complex_type_mode=positional;decimal_mode=text;encode_utf8={}>", encode_utf8 ? "true" : "false");
+            http_headers.push_back({"Accept", "application/json"});
+            http_headers.push_back({"Content-Type", "application/json"});
+            http_headers.push_back({"X-YT-Output-Format", fmt::format("{}json", output_params)});
+            return;
+        }
+        case YTsaurusReadTableFormat::Arrow:
+            http_headers.push_back({"Accept", "application/octet-stream"});
+            http_headers.push_back({"X-YT-Output-Format", "arrow"});
+            return;
+        case YTsaurusReadTableFormat::JsonWithTypes:
+            http_headers.push_back({"Accept", "application/json"});
+            http_headers.push_back({"Content-Type", "application/json"});
+            http_headers.push_back({"X-YT-Output-Format", "<annotate_with_types=%true;stringify=%true>json"});
+            return;
+    }
+    throw Exception(ErrorCodes::LOGICAL_ERROR, "Unexpected YTsaurus read_table format: {}", static_cast<int>(output_format));
+}
 
 ReadBufferPtr YTsaurusClient::createQueryRWBuffer(
     const URI & uri,
     ReadWriteBufferFromHTTP::OutStreamCallback out_callback,
     const std::string & http_method,
+    YTsaurusReadTableFormat output_format,
+    const String & parameters_header,
     std::string_view yson_parameters)
 {
-    std::string output_params = fmt::format("<uuid_mode=text_yql;complex_type_mode=positional;encode_utf8={}>", connection_info.encode_utf8  ?  "true" : "false");
     HTTPHeaderEntries http_headers{
-        /// Always use json format for input and output.
-        {"Accept", "application/json"},
-        {"Content-Type", "application/json"},
         {"Authorization", authorizationHeaderValue(connection_info.oauth_token)},
         {"X-YT-Header-Format", "<format=text>yson"},
-        {"X-YT-Output-Format", fmt::format("{}json", output_params)},
     };
+    appendOutputFormatHeaders(http_headers, output_format, connection_info.encode_utf8);
+    if (!parameters_header.empty())
+        http_headers.push_back({"X-YT-Parameters", parameters_header});
+
+    /// The proxy continues a sampled trace in its own spans (and those of the masters and data nodes it asks), under the
+    /// span of this request. Untraced queries send nothing, so YTsaurus does not trace them either.
+    const auto & trace_context = OpenTelemetry::CurrentContext();
+    if (trace_context.isTraceEnabled())
+    {
+        http_headers.push_back({"traceparent", trace_context.composeTraceparentHeader()});
+        if (!trace_context.tracestate.empty())
+            http_headers.push_back({"tracestate", trace_context.tracestate});
+    }
+    /// The proxy logs every line of a request with its correlation id: the id of the query (of the initial one on the
+    /// nodes of `ytsaurusCluster`) finds all the requests of a query in the logs of YTsaurus.
+    const ClientInfo & client_info = context->getClientInfo();
+    const String & query_id = client_info.initial_query_id.empty() ? context->getCurrentQueryId() : client_info.initial_query_id;
+    /// A query id is any string the client chose: one that does not fit in a header line is not sent.
+    if (!query_id.empty() && query_id.size() <= 256
+        && std::ranges::all_of(query_id, [](char c) { return c >= 0x20 && c < 0x7f; }))
+        http_headers.push_back({"X-YT-Correlation-Id", query_id});
+
+    ReadSettings read_settings = context->getReadSettings();
+    read_settings.http_settings.make_head_request = false;
 
     if (!yson_parameters.empty())
     {
@@ -265,7 +514,7 @@ ReadBufferPtr YTsaurusClient::createQueryRWBuffer(
     auto buf = BuilderRWBufferFromHTTP(uri)
                 .withConnectionGroup(HTTPConnectionGroupType::STORAGE)
                 .withMethod(http_method)
-                .withSettings(context->getReadSettings())
+                .withSettings(read_settings)
                 .withTimeouts(ConnectionTimeouts::getHTTPTimeouts(context->getSettingsRef(), context->getServerSettings()))
                 .withHostFilter(&context->getRemoteHostFilter())
                 .withRedirects(context->getSettingsRef()[Setting::max_http_get_redirects])
@@ -277,38 +526,30 @@ ReadBufferPtr YTsaurusClient::createQueryRWBuffer(
     return ReadBufferPtr(std::move(buf));
 }
 
-Poco::Dynamic::Var YTsaurusClient::getMetadata(const String & path)
+Poco::Dynamic::Var YTsaurusClient::executeStructuredQuery(YTsaurusQueryPtr query)
 {
-    YTsaurusQueryPtr get_query(new YTsaurusGetQuery(path));
-    auto buf = executeQuery(get_query);
-
+    auto buf = executeQuery(query);
     String json_str;
-
     readStringUntilEOF(json_str, *buf);
     Poco::JSON::Parser parser;
-    Poco::Dynamic::Var json = parser.parse(json_str);
-    return json;
+    return parser.parse(json_str);
 }
 
 Poco::JSON::Object::Ptr YTsaurusClient::getNodeMetadata(const String & cypress_path)
 {
-    String attributes_path = cypress_path + "/@";
-    auto json = getMetadata(attributes_path);
-    return json.extract<Poco::JSON::Object::Ptr>();
+    return executeStructuredQuery(std::make_shared<YTsaurusGetQuery>(cypress_path + "/@")).extract<Poco::JSON::Object::Ptr>();
 }
 
 Poco::Dynamic::Var YTsaurusClient::getNodeAttribute(const String & cypress_path, const String & attribute_name)
 {
-    String attribute_path = cypress_path + "/@" + attribute_name;
-    auto json = getMetadata(attribute_path);
-    return json;
+    return executeStructuredQuery(std::make_shared<YTsaurusGetQuery>(cypress_path + "/@" + attribute_name));
 }
 
 YTsaurusClient::PaginationInfo YTsaurusClient::getPaginationInfo(const String & path)
 {
     const auto node = getNodeMetadata(path);
     PaginationInfo result;
-    result.type = getNodeTypeFromAttributes(node);
+    result.type = parseNodeAttributes(node).type;
     if (result.type != YTsaurusNodeType::DYNAMIC_TABLE)
         return result;
 
@@ -378,19 +619,20 @@ YTsaurusClient::PaginationInfo YTsaurusClient::getPaginationInfo(const String & 
     return result;
 }
 
-YTsaurusClient::SchemaDescription YTsaurusClient::getTableSchema(const String & cypress_path)
+YTsaurusClient::SchemaDescription YTsaurusClient::getTableSchema(const YTsaurusNodeAttributes & attributes)
 {
-    auto schema = getNodeAttribute(cypress_path, "schema");
-    const auto & schema_json = schema.extract<Poco::JSON::Object::Ptr>();
+    const Poco::JSON::Object::Ptr & schema_json = attributes.schema;
+    if (!schema_json)
+        throw Exception(ErrorCodes::INCORRECT_DATA, "No schema in yt table attributes");
 
     if (!schema_json->has("$attributes"))
         throw Exception(ErrorCodes::INCORRECT_DATA, "No \"$attributes\" property in yt table schema");
 
-    auto attributes = schema_json->get("$attributes").extract<Poco::JSON::Object::Ptr>();
-    if (!attributes->has("strict"))
+    auto schema_attributes = schema_json->get("$attributes").extract<Poco::JSON::Object::Ptr>();
+    if (!schema_attributes->has("strict"))
         throw Exception(ErrorCodes::INCORRECT_DATA, "Broken YtSaurus schema json. Missing `strict` field in attributes.");
 
-    bool is_strict = attributes->getValue<bool>("strict");
+    bool is_strict = schema_attributes->getValue<bool>("strict");
 
     // Doesn't make sense to continue, schema isn't strict.
     if (!is_strict)
@@ -417,10 +659,29 @@ YTsaurusClient::SchemaDescription YTsaurusClient::getTableSchema(const String & 
     return {true, std::move(yt_columns)};
 }
 
-bool YTsaurusClient::checkSchemaCompatibility(const String & table_path, const SharedHeader & sample_block, String & reason, bool allow_nullable)
+std::vector<String> YTsaurusClient::getSortedKeyColumnNames(const YTsaurusNodeAttributes & attributes)
 {
-    auto yt_schema = getTableSchema(table_path);
+    const Poco::JSON::Object::Ptr & schema_json = attributes.schema;
+    if (!schema_json || !schema_json->has("$value"))
+        return {};
 
+    Poco::JSON::Array::Ptr columns_array = schema_json->get("$value").extract<Poco::JSON::Array::Ptr>();
+    std::vector<String> key_columns;
+    for (const Poco::Dynamic::Var & yt_column : *columns_array)
+    {
+        Poco::JSON::Object::Ptr yt_column_json = yt_column.extract<Poco::JSON::Object::Ptr>();
+        if (!yt_column_json->has("sort_order"))
+            break;
+        if (yt_column_json->getValue<String>("sort_order") != "ascending" || !yt_column_json->has("name"))
+            return {};
+        key_columns.push_back(yt_column_json->getValue<String>("name"));
+    }
+    return key_columns;
+}
+
+bool YTsaurusClient::checkSchemaCompatibility(const YTsaurusNodeAttributes & attributes, const SharedHeader & sample_block, String & reason, bool allow_nullable)
+{
+    auto yt_schema = getTableSchema(attributes);
     if (!yt_schema.is_strict)
         return true;
 
@@ -442,29 +703,25 @@ bool YTsaurusClient::checkSchemaCompatibility(const String & table_path, const S
     return true;
 }
 
-size_t YTsaurusClient::getTableNumberOfRows(const String & table_path)
-{
-    String lock_metadata_path = fmt::format("{}/@row_count", table_path);
-    YTsaurusQueryPtr get_query(new YTsaurusGetQuery(lock_metadata_path));
-    auto read_buff = executeQuery(get_query);
-    size_t row_count = 0;
-    DB::readIntText(row_count, *read_buff);
-    return row_count;
-}
-
 YTsaurusTableLock::YTsaurusTableLock(YTsaurusClientPtr client_, const String & cypress_path_, size_t transaction_timeout_ms)
     : client(client_)
 {
+    trace_context = OpenTelemetry::CurrentContext();
     transaction_id = client->startTx(transaction_timeout_ms);
-    lock_id = client->lock(cypress_path_, transaction_id);
-    auto node_id = client->getNodeIdFromLock(lock_id);
-    node_cypress_path = fmt::format("#{}",node_id);
+    auto [lock_result, attributes] = client->lockAndGetNodeAttributes(cypress_path_, transaction_id);
+    lock_id = lock_result.lock_id;
+    node_cypress_path = fmt::format("#{}", lock_result.node_id);
+    if (attributes.id == lock_result.node_id && attributes.revision == lock_result.revision)
+        node_attributes = std::move(attributes);
+    else
+        node_attributes = client->getNodeAttributes(node_cypress_path, transaction_id);
 }
 
 YTsaurusTableLock::~YTsaurusTableLock()
 {
     if (!transaction_id.empty())
     {
+        OpenTelemetry::TracingContextGuard trace_guard(trace_context);
         try {
             client->commitTx(transaction_id);
         }
@@ -472,6 +729,10 @@ YTsaurusTableLock::~YTsaurusTableLock()
         {
             LOG_WARNING(getLogger("YTsaurusTableLock"), "Can't commit transaction {}. Leave it. Exception: {}",
                 transaction_id, e.displayText());
+        }
+        catch (...)
+        {
+            tryLogCurrentException(getLogger("YTsaurusTableLock"), fmt::format("Can't commit transaction {}. Leave it", transaction_id), LogsLevel::warning);
         }
     }
 }
