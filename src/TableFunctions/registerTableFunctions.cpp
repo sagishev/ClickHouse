@@ -87,6 +87,7 @@ void registerTableFunctions()
 
 #if USE_YTSAURUS
     registerTableFunctionYTsaurus(factory);
+    registerTableFunctionYTsaurusCluster(factory);
 #endif
 
 }

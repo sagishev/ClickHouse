@@ -1,0 +1,9 @@
+<clickhouse>
+    <!-- Two "nodes" that are the same server: the initiator of ytsaurusCluster hands the read tasks to both connections. -->
+    <remote_servers>
+        <yt_test>
+            <shard><replica><host>instance</host><port>9000</port></replica></shard>
+            <shard><replica><host>localhost</host><port>9000</port></replica></shard>
+        </yt_test>
+    </remote_servers>
+</clickhouse>

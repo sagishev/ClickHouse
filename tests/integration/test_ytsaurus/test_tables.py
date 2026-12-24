@@ -1,3 +1,5 @@
+import json
+
 import pytest
 from helpers.cluster import ClickHouseCluster, is_arm
 
@@ -11,7 +13,7 @@ if is_arm():
 cluster = ClickHouseCluster(__file__)
 instance = cluster.add_instance(
     "instance",
-    main_configs=["configs/display_secrets.xml"],
+    main_configs=["configs/display_secrets.xml", "configs/ytsaurus_cluster.xml"],
     user_configs=["configs/allow_experimental_ytsaurus.xml"],
     with_ytsaurus=True,
     stay_alive=True,
@@ -569,3 +571,341 @@ def test_yt_parallelization(started_cluster):
     assert int(instance.query("SELECT sum(a) FROM t0")) == expected_sum
     instance.query("DROP TABLE t0 SYNC")
     yt.remove_table(table)
+
+
+def get_last_read_table_query():
+    instance.query("SYSTEM FLUSH LOGS")
+    query = instance.query(
+        """
+        SELECT decodeURLComponent(message)
+        FROM system.text_log
+        WHERE logger_name = 'YTsaurusClient'
+          AND message LIKE '%query type read_table%'
+        ORDER BY event_time_microseconds DESC
+        LIMIT 1
+        """
+    )
+    assert "read_table" in query
+    return query
+
+
+def test_ytsaurus_static_table_column_projection(started_cluster):
+    table_path = "//tmp/static_projection"
+    yt = YTsaurusCLI(started_cluster, instance, yt_uri_helper.host, yt_uri_helper.port)
+    yt.create_table(
+        table_path,
+        '{"a":1,"b":"first","c":"skip-c"}\n{"a":2,"b":"second","c":"skip-c"}',
+        dynamic=False,
+        schema={"a": "int32", "b": "string", "c": "string"},
+        sorted_columns={"a"},
+    )
+
+    instance.query(
+        f"CREATE TABLE yt_static_projection(a Int32, b String, c String) "
+        f"ENGINE=YTsaurus('{yt_uri_helper.uri}', '{table_path}', '{yt_uri_helper.token}')"
+    )
+    instance.rotate_logs()
+
+    assert instance.query("SELECT b FROM yt_static_projection") == "first\nsecond\n"
+
+    read_table_query = get_last_read_table_query()
+    assert 'columns=["b"]' in read_table_query
+
+    instance.query("DROP TABLE yt_static_projection SYNC")
+    yt.remove_table(table_path)
+
+
+def test_ytsaurus_static_table_primary_key_range_pushdown(started_cluster):
+    table_path = "//tmp/static_pk_range"
+    yt = YTsaurusCLI(started_cluster, instance, yt_uri_helper.host, yt_uri_helper.port)
+    data = "\n".join(f'{{"a":{i},"b":"value-{i}"}}' for i in range(100))
+    yt.create_table(
+        table_path,
+        data,
+        dynamic=False,
+        schema={"a": "int32", "b": "string"},
+        sorted_columns={"a"},
+    )
+
+    instance.query(
+        f"CREATE TABLE yt_static_range(a Int32, b String) "
+        f"ENGINE=YTsaurus('{yt_uri_helper.uri}', '{table_path}', '{yt_uri_helper.token}')"
+    )
+    instance.rotate_logs()
+
+    assert instance.query(
+        "SELECT b FROM yt_static_range WHERE a >= 40 AND a < 45 ORDER BY a"
+    ) == "".join(f"value-{i}\n" for i in range(40, 45))
+
+    read_table_query = get_last_read_table_query()
+    assert 'key_bound=[">=";[40]]' in read_table_query
+
+    # Several streams split the key range by rows; the last one reads to the end of the table.
+    split = (
+        f"ytsaurus('{yt_uri_helper.uri}', '{table_path}', '{yt_uri_helper.token}', 'a Int32, b String', "
+        "SETTINGS min_rows_for_spawn_stream = 10, max_streams = 4)"
+    )
+    assert instance.query(f"SELECT count(), sum(a) FROM {split} WHERE a >= 20 AND a < 90") == f"70\t{sum(range(20, 90))}\n"
+    instance.wait_for_log_line("Will read static table //tmp/static_pk_range with [2-4] streams split by key")
+    assert instance.query(f"SELECT count(), sum(a) FROM {split} WHERE a >= 20") == f"80\t{sum(range(20, 100))}\n"
+    instance.wait_for_log_line("Will read static table //tmp/static_pk_range with [2-4] streams split by rows")
+    assert instance.query(f"SELECT count(), sum(a) FROM {split} WHERE a > -5 AND a < 3") == f"3\t{sum(range(0, 3))}\n"
+    assert instance.query(f"SELECT count(), sum(a) FROM {split}") == f"100\t{sum(range(100))}\n"
+    assert instance.query(f"SELECT b FROM {split} WHERE a = 77") == "value-77\n"
+
+    instance.query("DROP TABLE yt_static_range SYNC")
+    yt.remove_table(table_path)
+
+
+def test_ytsaurus_static_table_virtual_columns(started_cluster):
+    table_path = "//tmp/static_virtuals"
+    yt = YTsaurusCLI(started_cluster, instance, yt_uri_helper.host, yt_uri_helper.port)
+    yt.create_table(
+        table_path,
+        '{"a":1}\n{"a":2}',
+        dynamic=False,
+        schema={"a": "int32"},
+        sorted_columns={"a"},
+    )
+
+    instance.query(
+        f"CREATE TABLE yt_virtuals(a Int32) "
+        f"ENGINE=YTsaurus('{yt_uri_helper.uri}', '{table_path}', '{yt_uri_helper.token}')"
+    )
+
+    assert (
+        instance.query("SELECT _database, _table, a FROM yt_virtuals ORDER BY a")
+        == "default\tyt_virtuals\t1\ndefault\tyt_virtuals\t2\n"
+    )
+
+    instance.query("DROP TABLE yt_virtuals SYNC")
+    yt.remove_table(table_path)
+
+
+def test_ytsaurus_static_table_string_primary_key_range_pushdown(started_cluster):
+    table_path = "//tmp/static_pk_range_string"
+    yt = YTsaurusCLI(started_cluster, instance, yt_uri_helper.host, yt_uri_helper.port)
+    yt.create_table(
+        table_path,
+        '{"k":"apple","v":1}\n{"k":"banana","v":2}\n{"k":"cherry","v":3}',
+        dynamic=False,
+        schema={"k": "string", "v": "int32"},
+        sorted_columns={"k"},
+    )
+
+    instance.query(
+        f"CREATE TABLE yt_static_range_string(k String, v Int32) "
+        f"ENGINE=YTsaurus('{yt_uri_helper.uri}', '{table_path}', '{yt_uri_helper.token}')"
+    )
+    instance.rotate_logs()
+
+    assert (
+        instance.query("SELECT v FROM yt_static_range_string WHERE k = 'banana'") == "2\n"
+    )
+
+    read_table_query = get_last_read_table_query()
+    assert 'key_bound=[">=";["banana"]]' in read_table_query
+
+    instance.query("DROP TABLE yt_static_range_string SYNC")
+    yt.remove_table(table_path)
+
+
+def test_ytsaurus_static_table_composite_primary_key_range_pushdown(started_cluster):
+    table_path = "//tmp/static_pk_range_composite"
+    yt = YTsaurusCLI(started_cluster, instance, yt_uri_helper.host, yt_uri_helper.port)
+    rows = [
+        {"k_int": k_int, "k_str": k_str, "k_bool": k_bool, "v": index}
+        for index, (k_int, k_str, k_bool) in enumerate(
+            (k_int, k_str, k_bool)
+            for k_int in (1, 2, 3)
+            for k_str in ("a", "b")
+            for k_bool in (False, True)
+        )
+    ]
+    yt.create_table(
+        table_path,
+        "\n".join(json.dumps(row) for row in rows),
+        dynamic=False,
+        schema={"k_int": "int64", "k_str": "string", "k_bool": "boolean", "v": "int32"},
+        sorted_columns={"k_int", "k_str", "k_bool"},
+    )
+
+    instance.query(
+        f"CREATE TABLE yt_static_range_composite(k_int Int64, k_str String, k_bool Bool, v Int32) "
+        f"ENGINE=YTsaurus('{yt_uri_helper.uri}', '{table_path}', '{yt_uri_helper.token}')"
+    )
+    instance.rotate_logs()
+
+    assert (
+        instance.query(
+            "SELECT v FROM yt_static_range_composite WHERE k_int = 2 AND k_str = 'b' AND NOT k_bool"
+        )
+        == "6\n"
+    )
+    read_table_query = get_last_read_table_query()
+    assert 'key_bound=[">=";[2;"b";%false]]' in read_table_query
+    assert 'key_bound=["<=";[2;"b";%false]]' in read_table_query
+
+    assert (
+        instance.query(
+            "SELECT v FROM yt_static_range_composite WHERE k_int = 2 AND k_str > 'a' ORDER BY v"
+        )
+        == "6\n7\n"
+    )
+    read_table_query = get_last_read_table_query()
+    assert 'key_bound=[">";[2;"a"]]' in read_table_query
+    assert 'key_bound=["<=";[2]]' in read_table_query
+
+    instance.query("DROP TABLE yt_static_range_composite SYNC")
+    yt.remove_table(table_path)
+
+
+def test_ytsaurus_static_table_arrow_encoding(started_cluster):
+    table_path = "//tmp/static_arrow"
+    yt = YTsaurusCLI(started_cluster, instance, yt_uri_helper.host, yt_uri_helper.port)
+    data = "\n".join(f'{{"a":{i},"b":"value-{i}"}}' for i in range(100))
+    yt.create_table(
+        table_path,
+        data,
+        dynamic=False,
+        schema={"a": "int32", "b": "string"},
+        sorted_columns={"a"},
+    )
+
+    instance.query(
+        f"CREATE TABLE yt_static_arrow(a Int32, b String) "
+        f"ENGINE=YTsaurus('{yt_uri_helper.uri}', '{table_path}', '{yt_uri_helper.token}') "
+        f"SETTINGS read_table_arrow_encoding = 1"
+    )
+    instance.rotate_logs()
+
+    assert instance.query("SELECT sum(a) FROM yt_static_arrow") == f"{sum(range(100))}\n"
+    assert instance.query("SELECT b FROM yt_static_arrow WHERE a = 42") == "value-42\n"
+
+    instance.query("SYSTEM FLUSH LOGS")
+    assert "arrow encoding" in instance.query(
+        """
+        SELECT message
+        FROM system.text_log
+        WHERE logger_name = 'YTsaurusSourceFactory'
+          AND message LIKE '%arrow encoding%'
+        ORDER BY event_time_microseconds DESC
+        LIMIT 1
+        """
+    )
+
+    instance.query("DROP TABLE yt_static_arrow SYNC")
+    yt.remove_table(table_path)
+
+
+def test_ytsaurus_cluster_table_function(started_cluster):
+    table_path = "//tmp/cluster_static"
+    yt = YTsaurusCLI(started_cluster, instance, yt_uri_helper.host, yt_uri_helper.port)
+    N = 1000
+    yt.create_table(
+        table_path,
+        "\n".join(f'{{"a":{i},"b":"value-{i}"}}' for i in range(N)),
+        dynamic=False,
+        schema={"a": "int32", "b": "string"},
+    )
+    instance.rotate_logs()
+
+    plain = f"ytsaurus('{yt_uri_helper.uri}', '{table_path}', '{yt_uri_helper.token}', 'a Int32, b String')"
+    # Tiny tasks, so that the table is split into many of them and both connections of the cluster read some.
+    clustered = (
+        f"ytsaurusCluster('yt_test', '{yt_uri_helper.uri}', '{table_path}', '{yt_uri_helper.token}', 'a Int32, b String', "
+        "SETTINGS cluster_data_weight_per_partition = 1000, max_streams = 2)"
+    )
+    query = "SELECT count(), sum(a), sum(length(b)) FROM {}"
+    assert instance.query(query.format(clustered)) == instance.query(query.format(plain))
+    assert instance.query(query.format(clustered)) == f"{N}\t{N * (N - 1) // 2}\t{sum(len(f'value-{i}') for i in range(N))}\n"
+    assert instance.query(f"SELECT b FROM {clustered} WHERE a = 777") == "value-777\n"
+
+    instance.wait_for_log_line("Will read static table //tmp/cluster_static on the cluster in")
+    yt.remove_table(table_path)
+
+
+def test_ytsaurus_cluster_key_range_pushdown(started_cluster):
+    table_path = "//tmp/cluster_sorted"
+    yt = YTsaurusCLI(started_cluster, instance, yt_uri_helper.host, yt_uri_helper.port)
+    yt.create_table(
+        table_path,
+        "\n".join(f'{{"a":{i},"b":"value-{i}"}}' for i in range(100)),
+        dynamic=False,
+        schema={"a": "int32", "b": "string"},
+        sorted_columns={"a"},
+    )
+    instance.rotate_logs()
+
+    def clustered(extra_settings=""):
+        return (
+            f"ytsaurusCluster('yt_test', '{yt_uri_helper.uri}', '{table_path}', '{yt_uri_helper.token}', 'a Int32, b String', "
+            f"SETTINGS cluster_data_weight_per_partition = 100{extra_settings})"
+        )
+
+    expected = "".join(f"value-{i}\n" for i in range(40, 45))
+    query = "SELECT b FROM {} WHERE a >= 40 AND a < 45 ORDER BY a"
+
+    # By default a key range bounded on both sides is split by the key into several tasks, with no transaction and no
+    # `partition_tables`.
+    assert instance.query(query.format(clustered())) == expected
+    instance.wait_for_log_line("Will read static table //tmp/cluster_sorted on the cluster in [2-5] tasks split by key.*key_bound")
+    read_table_query = get_last_read_table_query()
+    assert "row_index=" not in read_table_query
+    assert "transaction_id=" not in read_table_query
+
+    # A key range open on one side is split by rows.
+    assert instance.query(f"SELECT count(), sum(a) FROM {clustered()} WHERE a >= 90") == f"10\t{sum(range(90, 100))}\n"
+    instance.wait_for_log_line("Will read static table //tmp/cluster_sorted on the cluster in [2-9] tasks split by rows.*key_bound")
+    read_table_query = get_last_read_table_query()
+    assert 'key_bound=[">=";[90]];row_index=' in read_table_query
+    assert instance.query(f"SELECT count() FROM {clustered()} WHERE a > 1000") == "0\n"
+
+    # A single key is one task.
+    assert instance.query(f"SELECT b FROM {clustered()} WHERE a = 42") == "value-42\n"
+    instance.wait_for_log_line("Will read static table //tmp/cluster_sorted on the cluster in 1 tasks split by rows")
+
+    # With the lock the tasks read under its transaction.
+    assert instance.query(query.format(clustered(", use_lock = 1"))) == expected
+    read_table_query = get_last_read_table_query()
+    assert "transaction_id=" in read_table_query
+
+    # `partition_tables` splits the key range by the data weight of the read columns.
+    assert instance.query(query.format(clustered(", cluster_partition_tables = 1"))) == expected
+    instance.wait_for_log_line("Will read static table //tmp/cluster_sorted on the cluster in .*by partition_tables.*key_bound")
+    yt.remove_table(table_path)
+
+
+def test_ytsaurus_cluster_dynamic_table_rejected(started_cluster):
+    table_path = "//tmp/cluster_dynamic"
+    yt = YTsaurusCLI(started_cluster, instance, yt_uri_helper.host, yt_uri_helper.port)
+    yt.create_table(
+        table_path,
+        '{"a":10,"b":"20"}',
+        dynamic=True,
+        schema={"a": "int32", "b": "string"},
+        retry_count=5,
+    )
+    error = instance.query_and_get_error(
+        f"SELECT * FROM ytsaurusCluster('yt_test', '{yt_uri_helper.uri}', '{table_path}', '{yt_uri_helper.token}', 'a Int32, b String')"
+    )
+    assert "ytsaurusCluster reads only static tables" in error
+    yt.remove_table(table_path)
+
+
+def test_ytsaurus_cluster_hiding_credentials(started_cluster):
+    table_path = "//tmp/cluster_secret"
+    yt = YTsaurusCLI(started_cluster, instance, yt_uri_helper.host, yt_uri_helper.port)
+    yt.create_table(table_path, '{"a":1}', dynamic=False, schema={"a": "int32"})
+    instance.query(
+        f"SELECT * FROM ytsaurusCluster('yt_test', '{yt_uri_helper.uri}', '{table_path}', '{yt_uri_helper.token}', 'a Int32') "
+        "SETTINGS log_comment = 'ytsaurus_cluster_secret'"
+    )
+    instance.query("SYSTEM FLUSH LOGS")
+    # The initiator and the secondary queries on the nodes: none of them shows the token.
+    logged = instance.query(
+        "SELECT query FROM system.query_log WHERE log_comment = 'ytsaurus_cluster_secret' AND type = 'QueryFinish'"
+    )
+    assert logged.count("[HIDDEN]") >= 3
+    assert yt_uri_helper.token not in logged
+    yt.remove_table(table_path)
